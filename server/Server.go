@@ -1301,7 +1301,13 @@ func (T *Group) updateConfigSites(conf config.Sites) error {
 // prepareServer 用 conf 准备一个全新的、尚未监听的服务器。
 // 重启时先确认新配置可用，再停止旧服务。
 func (T *Group) prepareServer(laddr string, conf config.Listen) (*Server, error) {
-	srv := &Server{Addr: laddr}
+	srv := &Server{
+		Addr: laddr,
+		Server: &http.Server{
+			ErrorLog: T.ErrorLog,
+		},
+	}
+
 	if err := srv.ConfigConn(&conf.CC); err != nil {
 		return nil, err
 	}

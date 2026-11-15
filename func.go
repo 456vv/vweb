@@ -44,6 +44,10 @@ func AutoCert(ac *autocert.Manager, tlsconf *tls.Config, handler http.Handler) h
 	// 避免覆盖共享 tlsconf 上的其它证书逻辑。
 	prevGetCert := tlsconf.GetCertificate
 	tlsconf.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if hello.ServerName == "" {
+			return nil, errors.New("ssl server name is empty")
+		}
+
 		// TLS-ALPN-01 验证握手必须由 autocert 应答
 		if slices.Contains(hello.SupportedProtos, acme.ALPNProto) {
 			return ac.GetCertificate(hello)
@@ -83,7 +87,7 @@ func AutoCert(ac *autocert.Manager, tlsconf *tls.Config, handler http.Handler) h
 			if prevGetCert != nil {
 				return prevGetCert(hello)
 			}
-			log.Println(err)
+			log.Println(hello.ServerName, err)
 			// 返回 nil,nil 让 tls 继续使用 tlsconf.Certificates
 			return nil, nil
 		}
