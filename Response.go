@@ -59,9 +59,10 @@ func (T *response) WriteString(s string) (int, error) {
 func (T *response) ReadFrom(src io.Reader) (written int64, err error) {
 	var (
 		f, hasFlush = T.w.(http.Flusher)
-		p           = make([]byte, defaultDataBufioSize)
+		bufp        = copyBufPool.Get().(*[]byte)
+		p           = *bufp
 	)
-	// 正常读出文件
+	defer copyBufPool.Put(bufp)
 	for {
 		nr, er := src.Read(p)
 		if nr > 0 {

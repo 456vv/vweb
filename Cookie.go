@@ -75,6 +75,9 @@ func (c *Cookie) Add(name, value, path, domain string, maxAge int, secure, only 
 	default:
 		sameSite = http.SameSiteDefaultMode
 	}
+	if sameSite == http.SameSiteNoneMode {
+		secure = true // 现代浏览器要求 SameSite=None 必须配 Secure，否则丢弃
+	}
 
 	cookie := &http.Cookie{
 		Name:     name,

@@ -93,7 +93,9 @@ func (T *pluginHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// io.Copy(rw, body)
 	flush, canFlush := w.(http.Flusher)
 
-	p := make([]byte, defaultDataBufioSize)
+	bufp := copyBufPool.Get().(*[]byte)
+	p := *bufp
+	defer copyBufPool.Put(bufp)
 	for {
 		nr, er := body.Read(p)
 		if nr > 0 {

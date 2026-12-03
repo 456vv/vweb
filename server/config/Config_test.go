@@ -1870,7 +1870,7 @@ func TestConfigRPCClient_Basic(t *testing.T) {
 	if c.ConnPool == nil {
 		t.Fatal("ConnPool 未创建")
 	}
-	if c.ConnPool.IdleConn != 5 || c.ConnPool.MaxConn != 10 {
+	if c.ConnPool.Config().IdleConn != 5 || c.ConnPool.Config().MaxConn != 10 {
 		t.Fatalf("连接池配置: %+v", c.ConnPool)
 	}
 }

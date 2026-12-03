@@ -924,18 +924,23 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 }
 
 // closeDynamicCache 先关闭缓存里的动态处理器
-func closeDynamicCache(dCache *vmap.Map) {
-	if dCache == nil {
+func closeDynamicCache(se *siteExtendInfo) {
+	if se == nil {
 		return
 	}
+	se.dynamicMu.Lock()
 	var handlers []*vweb.ServerHandlerDynamic
-	dCache.Range(func(_, v any) bool {
-		if d, ok := v.(*vweb.ServerHandlerDynamic); ok && d != nil {
-			handlers = append(handlers, d)
-		}
-		return true
-	})
-	dCache.Reset()
+	if se.dynamicCache != nil {
+		se.dynamicCache.Range(func(_, v any) bool {
+			if d, ok := v.(*vweb.ServerHandlerDynamic); ok && d != nil {
+				handlers = append(handlers, d)
+			}
+			return true
+		})
+		se.dynamicCache.Reset()
+	}
+	se.dynamicMu.Unlock()
+
 	for _, d := range handlers {
 		d.Close()
 	}
@@ -1123,7 +1128,7 @@ func (T *Group) updateSitePoolAdd(cSite config.Site) {
 	se.publish(&cSite, T.compileForwards(&cSite))
 
 	if oldConf != nil && (!reflect.DeepEqual(oldConf.Directory, cSite.Directory) || !reflect.DeepEqual(oldConf.Dynamic, cSite.Dynamic)) {
-		closeDynamicCache(se.dynamicCache)
+		closeDynamicCache(se)
 	}
 
 	// 防止配置发布前有请求过来，导致旧站点在这个窗口内返回 500
@@ -1184,7 +1189,7 @@ func (T *Group) updateSitePoolDel(siteEffectiveIdent, siteEffectiveHosts []strin
 				}
 				return true
 			})
-			closeDynamicCache(se.dynamicCache)
+			closeDynamicCache(se)
 
 			// 关闭服务组时需要等待会话 Defer 执行完毕。
 			if wg != nil {
@@ -1668,12 +1673,9 @@ func waitTimeout(wg *sync.WaitGroup, d time.Duration) bool {
 // Close 关闭服务集群。
 func (T *Group) Close() error {
 	T.configMu.Lock()
-	defer T.configMu.Unlock()
-
 	T.closing.Store(true)
 	wasRunning := T.run.Swap(false)
 
-	// 关闭监听
 	var srvs []*Server
 	T.srvMan.Range(func(_, v any) bool {
 		if srv, ok := v.(*Server); ok && srv != nil {
@@ -1682,11 +1684,14 @@ func (T *Group) Close() error {
 		return true
 	})
 	T.srvMan.Reset()
+	sitePool := T.sitePool
+	T.configMu.Unlock()
+
+	// 服务器关闭：锁外执行，避免持锁阻塞
 	for _, srv := range srvs {
 		srv.mu.Lock()
 		graceful := srv.Server != nil && srv.cServer != nil && srv.cServer.ShutdownConn
 		srv.mu.Unlock()
-		// ShutdownConn=true 时先优雅关闭，超时或失败再降级为硬 Close。
 		if graceful {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			if err := srv.Shutdown(ctx); err != nil {
@@ -1698,25 +1703,28 @@ func (T *Group) Close() error {
 		srv.Close()
 	}
 
-	// 无论是否 running 都执行资源清理（每步都做 nil 判断与幂等）
-	if T.sitePool != nil {
+	// 会话释放：锁外执行，用户 Defer 回调不再与 configMu 死锁
+	if sitePool != nil {
 		var wg sync.WaitGroup
 		T.updateSitePoolDel(nil, nil, &wg)
 		if !waitTimeout(&wg, sessionFreeWaitTimeout) {
 			T.errorf("server: 等待会话 Defer 超过 %s，放弃等待\n", sessionFreeWaitTimeout)
 		}
-		T.sitePool.Close()
-		T.sitePool = nil
+		sitePool.Close()
 	}
-	T.siteMan = nil
 
-	if T.exit != nil {
-		close(T.exit)
-		T.exit = nil
+	T.configMu.Lock()
+	T.sitePool = nil
+	T.siteMan = nil
+	exit := T.exit
+	T.exit = nil
+	T.configMu.Unlock()
+
+	if exit != nil {
+		close(exit)
 	}
 
 	if !wasRunning {
-		// 保留"已经关闭过"的可观测语义，但资源已释放
 		return fmt.Errorf("server: 服务组已经关闭！")
 	}
 	return nil

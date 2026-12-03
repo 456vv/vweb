@@ -3018,7 +3018,11 @@ func buildFieldIndex(t reflect.Type, allow bool) fieldIndex {
 
 	if box.n.Add(1) > maxFieldCache {
 		fresh := &indexCache{}
-		fieldCachePtr.CompareAndSwap(box, fresh)
+		if fieldCachePtr.CompareAndSwap(box, fresh) {
+			box = fresh
+		} else {
+			box = fieldCacheBox()
+		}
 	}
 	actual, _ := box.m.LoadOrStore(key, m)
 	return actual.(fieldIndex)

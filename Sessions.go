@@ -138,11 +138,11 @@ func (T *Sessions) CheckDeadAll() []any {
 	)
 	currTime := time.Now()
 
-	// Range 内只做标记与收集，不执行用户代码。
-	// 用户在 Defer 里若回调 Sessions 方法会与 vmap.Map.Range 内部锁或后续 Lock 争用，
-	// 且会延长 Range 持锁时间，扩大延迟。
 	T.ss.Range(func(id, mse any) bool {
-		ms := mse.(*manageSession)
+		ms, ok := mse.(*manageSession)
+		if !ok || ms == nil {
+			return true
+		}
 		if ms.unavailable.Load() {
 			expired = append(expired, expiredEntry{id: id, ms: ms})
 			return true

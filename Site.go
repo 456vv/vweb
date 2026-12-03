@@ -30,6 +30,7 @@ type SitePool struct {
 	tick   *time.Ticker // 定时回收会话
 	exit   chan bool    // 退出信号
 	closed atomic.Bool  // 是否已关闭
+	tickMu sync.Mutex   // 保护 tick 的 Reset/Stop 竞态
 }
 
 // NewSitePool 创建站点池并启动后台回收协程（默认每秒一次）。
@@ -98,15 +99,15 @@ func (T *SitePool) RangeSite(f func(name string, site *Site) bool) {
 // SetRecoverSession 设置回收无效会话的间隔。默认为 1 秒。
 // d <= 0 时强制为 1 秒，防止 ticker 高频空转打满 CPU。
 func (T *SitePool) SetRecoverSession(d time.Duration) {
-	if T.closed.Load() {
-		return
-	}
 	if d <= 0 {
 		d = time.Second // 防止 <=0 导致 ticker 高频空转打满 CPU
 	}
-	if T.tick != nil {
-		T.tick.Reset(d)
+	T.tickMu.Lock()
+	defer T.tickMu.Unlock()
+	if T.closed.Load() || T.tick == nil {
+		return
 	}
+	T.tick.Reset(d)
 }
 
 // start 后台循环：定时对每个站点执行 sessions.CheckDeadAll。
@@ -135,9 +136,11 @@ L:
 // 已关闭则返回 "SitePool is closed"。
 func (T *SitePool) Close() error {
 	if !T.closed.Swap(true) {
+		T.tickMu.Lock()
 		if T.tick != nil {
 			T.tick.Stop()
 		}
+		T.tickMu.Unlock()
 		if T.exit != nil {
 			close(T.exit)
 		}

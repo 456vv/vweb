@@ -1091,53 +1091,55 @@ func configRPCClient(c *vweb.PluginRPCClient, conf *SitePlugin) error {
 		c.ConnPool = new(vconnpool.Pool)
 	}
 
+	var err error
+
 	// 空闲连接数与最大连接数（负值视为 0，表示不限制或禁用复用）
-	idleConn := max(conf.IdeConn, 0)
-	maxConn := max(conf.MaxConn, 0)
-	c.ConnPool.IdleConn = idleConn
-	c.ConnPool.MaxConn = maxConn
-
-	// 确保 Dialer 可用。仅在为 nil 时创建标准 net.Dialer；
-	// 若已存在非 *net.Dialer 实现，则拒绝设置超时/本地地址，避免静默破坏用户自定义行为。
-	if c.ConnPool.Dialer == nil {
-		c.ConnPool.Dialer = new(net.Dialer)
-	}
-
-	d, ok := c.ConnPool.Dialer.(*net.Dialer)
-	if !ok {
-		return fmt.Errorf("configRPCClient: ConnPool.Dialer 已存在且不是 *net.Dialer，无法安全设置 Timeout/KeepAlive/LocalAddr/FallbackDelay")
-	}
-
-	// 设置本地拨号地址（跨平台支持 IPv4/IPv6/域名，纯 IP 或无端口时自动补 :0）
-	if conf.LocalAddr != "" {
-		localAddr := conf.LocalAddr
-		// 判断是否已包含端口：SplitHostPort 失败即表示无端口（或格式不完整）
-		if _, _, err := net.SplitHostPort(localAddr); err != nil {
-			localAddr = net.JoinHostPort(localAddr, "0") // 自动处理 IPv6 方括号
+	c.ConnPool.UpdateConfig(func(c *vconnpool.Config) {
+		c.IdleConn = max(conf.IdeConn, 0)
+		c.MaxConn = max(conf.MaxConn, 0)
+		// 确保 Dialer 可用。仅在为 nil 时创建标准 net.Dialer；
+		// 若已存在非 *net.Dialer 实现，则拒绝设置超时/本地地址，避免静默破坏用户自定义行为。
+		if c.Dialer == nil {
+			c.Dialer = new(net.Dialer)
+		}
+		d, ok := c.Dialer.(*net.Dialer)
+		if !ok {
+			err = fmt.Errorf("configRPCClient: ConnPool.Dialer 已存在且不是 *net.Dialer，无法安全设置 Timeout/KeepAlive/LocalAddr/FallbackDelay")
+			return
 		}
 
-		netTCPAddr, err := net.ResolveTCPAddr("tcp", localAddr)
-		if err != nil {
-			return fmt.Errorf("ConfigSitePlugin.LocalAddr 地址无法解析(%s)：%w。格式应为 IP:0、[IPv6]:0 或 domain:0", conf.LocalAddr, err)
+		// 设置本地拨号地址（跨平台支持 IPv4/IPv6/域名，纯 IP 或无端口时自动补 :0）
+		if conf.LocalAddr != "" {
+			localAddr := conf.LocalAddr
+			// 判断是否已包含端口：SplitHostPort 失败即表示无端口（或格式不完整）
+			if _, _, e := net.SplitHostPort(localAddr); e != nil {
+				localAddr = net.JoinHostPort(localAddr, "0") // 自动处理 IPv6 方括号
+			}
+
+			netTCPAddr, e := net.ResolveTCPAddr("tcp", localAddr)
+			if e != nil {
+				err = fmt.Errorf("ConfigSitePlugin.LocalAddr 地址无法解析(%s)：%w。格式应为 IP:0、[IPv6]:0 或 domain:0", conf.LocalAddr, e)
+				return
+			}
+			d.LocalAddr = netTCPAddr
+		} else {
+			// 清空 LocalAddr 时复位，避免复用池残留旧地址。
+			d.LocalAddr = nil
 		}
-		d.LocalAddr = netTCPAddr
-	} else {
-		// 清空 LocalAddr 时复位，避免复用池残留旧地址。
-		d.LocalAddr = nil
-	}
 
-	// 超时相关设置（毫秒 → time.Duration，负值钳制为 0）
-	// Timeout/KeepAlive 为 0 表示无超时；FallbackDelay 为 0 时保留 net.Dialer 内部默认 300ms（双栈 Happy Eyeballs）
-	timeout := max(conf.Timeout, 0)
-	d.Timeout = millis(timeout)
+		// 超时相关设置（毫秒 → time.Duration，负值钳制为 0）
+		// Timeout/KeepAlive 为 0 表示无超时；FallbackDelay 为 0 时保留 net.Dialer 内部默认 300ms（双栈 Happy Eyeballs）
+		timeout := max(conf.Timeout, 0)
+		d.Timeout = millis(timeout)
 
-	keepAlive := max(conf.KeepAlive, 0)
-	d.KeepAlive = millis(keepAlive)
+		keepAlive := max(conf.KeepAlive, 0)
+		d.KeepAlive = millis(keepAlive)
 
-	fallbackDelay := max(conf.FallbackDelay, 0)
-	d.FallbackDelay = millis(fallbackDelay)
+		fallbackDelay := max(conf.FallbackDelay, 0)
+		d.FallbackDelay = millis(fallbackDelay)
+	})
 
-	return nil
+	return err
 }
 
 // parseConf 读取并反序列化单个配置文件，按后缀选择 JSON 或 TOML。

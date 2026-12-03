@@ -3,7 +3,7 @@ module github.com/456vv/vweb/v3
 go 1.26.0
 
 require (
-	github.com/456vv/vconnpool/v3 v3.2.11
+	github.com/456vv/vconnpool/v3 v3.6.5
 	github.com/456vv/verror v1.1.0
 	github.com/456vv/vmap/v2 v2.4.2
 	github.com/456vv/x/vweb_dynamic v0.0.0-20261110121736-c4bdc0a4bdfe
@@ -15,7 +15,7 @@ require (
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/ugorji/go/codec v1.3.2
 	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.62.0
+	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
 )
 
@@ -23,6 +23,7 @@ require (
 	github.com/456vv/vbody/v2 v2.2.1 // indirect
 	github.com/456vv/vcipher v1.0.0 // indirect
 	github.com/456vv/vconn v1.4.6 // indirect
+	github.com/456vv/vconn/v2 v2.3.0 // indirect
 	github.com/456vv/verifycode v1.0.3 // indirect
 	github.com/456vv/vforward/v2 v2.0.1 // indirect
 	github.com/456vv/x/db v0.0.0-20261110121736-c4bdc0a4bdfe // indirect
