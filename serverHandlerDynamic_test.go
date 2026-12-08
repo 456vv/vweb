@@ -3,6 +3,7 @@ package vweb
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -77,6 +78,10 @@ func (m *mockDynamicTemplater) Parse(r io.Reader) error {
 }
 
 func (m *mockDynamicTemplater) Execute(name string, out io.Writer, dot ...any) error {
+	return m.ExecuteContext(context.Background(), name, out, dot...)
+}
+
+func (m *mockDynamicTemplater) ExecuteContext(ctx context.Context, name string, out io.Writer, dot ...any) error {
 	if m.executeFn != nil {
 		return m.executeFn(name, out, dot...)
 	}

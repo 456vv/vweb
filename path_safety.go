@@ -67,7 +67,7 @@ func evalPathWithinRoot(rootAbs, targetAbs string) (string, error) {
 // 支持 /a/../b：path.Clean("/"+pagePath) 消解 ".."，前导 "/" 保证不能越出根。
 // 安全性由三层兜底：isLocalPath(rel)（跨平台分隔符）、evalPathWithinRoot（symlink）、
 // 调用方的 os.Stat（404）。
-func resolvePagePath(rootPath, pagePath, urlPath, defaultPage string) (cleanPage, fileAbs, rel string, err error) {
+func resolvePagePath(rootPath, pagePath, urlPath, defaultPage string) (cleanPage, fileAbs string, err error) {
 	if pagePath == "" {
 		pagePath = urlPath
 	}
@@ -81,27 +81,27 @@ func resolvePagePath(rootPath, pagePath, urlPath, defaultPage string) (cleanPage
 
 	rootAbs, err := filepath.Abs(rootPath)
 	if err != nil {
-		return "", "", "", errInvalidRootPath
+		return "", "", errInvalidRootPath
 	}
 	fileAbs, err = filepath.Abs(filepath.Clean(filePath))
 	if err != nil {
-		return "", "", "", errInvalidFilePath
+		return "", "", errInvalidFilePath
 	}
-	rel, err = filepath.Rel(rootAbs, fileAbs)
+	rel, err := filepath.Rel(rootAbs, fileAbs)
 	if err != nil || !isLocalPath(rel) {
-		return "", "", "", errPathTraversal
+		return "", "", errPathTraversal
 	}
 	fileAbs, err = evalPathWithinRoot(rootAbs, fileAbs)
 	if err != nil {
-		return "", "", "", err
+		return "", "", err
 	}
-	return pagePath, fileAbs, rel, nil
+	return pagePath, fileAbs, nil
 }
 
 // resolveVirtualPath 解析自定义存储（ReadFile != nil）的页面路径。
 // 不访问本地文件系统：RootPath 视为逻辑前缀，fileAbs 直接交给 ReadFile。
 // 支持 /a/../b：path.Clean 消解 ".."，isLocalPath 兜底跨平台分隔符。
-func resolveVirtualPath(rootPath, pagePath, urlPath, defaultPage string) (cleanPage, fileAbs, rel string, err error) {
+func resolveVirtualPath(rootPath, pagePath, urlPath, defaultPage string) (string, string, error) {
 	if pagePath == "" {
 		pagePath = urlPath
 	}
@@ -111,10 +111,10 @@ func resolveVirtualPath(rootPath, pagePath, urlPath, defaultPage string) (cleanP
 		pagePath = defaultPage
 	}
 	if !isLocalPath(pagePath) {
-		return "", "", "", errPathTraversal
+		return "", "", errPathTraversal
 	}
-	fileAbs = path.Join(rootPath, pagePath)
-	return pagePath, fileAbs, pagePath, nil
+	fileAbs := path.Join(rootPath, pagePath)
+	return pagePath, fileAbs, nil
 }
 
 // isLocalPath 检查相对路径是否安全。

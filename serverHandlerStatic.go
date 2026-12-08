@@ -228,7 +228,7 @@ func (T *ServerHandlerStatic) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 		return
 	}
 
-	_, fileAbs, _, err := resolvePagePath(T.RootPath, T.PagePath, req.URL.Path, "index.html")
+	_, fileAbs, err := resolvePagePath(T.RootPath, T.PagePath, req.URL.Path, "index.html")
 	if err != nil {
 		switch {
 		case errors.Is(err, errInvalidRootPath):

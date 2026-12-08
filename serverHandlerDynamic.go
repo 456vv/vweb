@@ -3,6 +3,7 @@ package vweb
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -45,9 +46,10 @@ func putBuffer(buf *bytes.Buffer) {
 // DynamicTemplater 动态模板接口规范
 type DynamicTemplater interface {
 	SetPath(root string, page string)
-	Parse(r io.Reader) (err error)                        // 解析模板内容
-	Execute(name string, out io.Writer, dot ...any) error // 执行模板并输出
-	Close() error                                         // 释放相关资源
+	Parse(r io.Reader) (err error)                                                    // 解析模板内容
+	Execute(name string, out io.Writer, dot ...any) error                             // 执行模板并输出
+	ExecuteContext(ctx context.Context, name string, out io.Writer, dot ...any) error // 执行模板并输出
+	Close() error                                                                     // 释放相关资源
 }
 
 // DynamicTemplateFunc 声明动态模板获取函数类型
@@ -297,13 +299,13 @@ func (T *ServerHandlerDynamic) getOrCreateExecutor(req *http.Request) (*refCount
 	//   ReadFile != nil → 虚拟路径，不访问本地文件系统；
 	//   ReadFile == nil → 本地文件系统，完整解析 + 符号链接逃逸校验。
 	var (
-		pagePath, fileAbs, rel string
-		err                    error
+		pagePath, fileAbs string
+		err               error
 	)
 	if T.ReadFile != nil {
-		pagePath, fileAbs, rel, err = resolveVirtualPath(T.RootPath, T.PagePath, req.URL.Path, "index.go")
+		pagePath, fileAbs, err = resolveVirtualPath(T.RootPath, T.PagePath, req.URL.Path, "index.go")
 	} else {
-		pagePath, fileAbs, rel, err = resolvePagePath(T.RootPath, T.PagePath, req.URL.Path, "index.go")
+		pagePath, fileAbs, err = resolvePagePath(T.RootPath, T.PagePath, req.URL.Path, "index.go")
 	}
 	if err != nil {
 		return nil, err
@@ -318,26 +320,26 @@ func (T *ServerHandlerDynamic) getOrCreateExecutor(req *http.Request) (*refCount
 		fi, statErr := os.Stat(fileAbs)
 		if statErr != nil {
 			T.cleanupCacheEntry(pagePath)
-			return nil, classifyFileError(statErr, rel)
+			return nil, classifyFileError(statErr, pagePath)
 		}
 		if fi.IsDir() {
-			return nil, classifyFileError(errNotRegularFile, rel)
+			return nil, classifyFileError(errNotRegularFile, pagePath)
 		}
 		// 与静态处理器对齐：打开前拒绝 FIFO、设备文件等，
 		// 防止 os.OpenFile 在特殊文件上阻塞 goroutine。
 		if !fi.Mode().IsRegular() {
-			return nil, classifyFileError(errNotRegularFile, rel)
+			return nil, classifyFileError(errNotRegularFile, pagePath)
 		}
 		modeTime = fi.ModTime()
 	} else {
 		reader, modeTime, err = T.ReadFile(fileAbs, req.URL)
 		if err != nil {
 			T.cleanupCacheEntry(pagePath)
-			return nil, classifyFileError(err, rel)
+			return nil, classifyFileError(err, pagePath)
 		}
 		// ReadFile 契约要求 reader 非 nil，否则后续逻辑会误走本地文件系统分支。
 		if reader == nil {
-			return nil, fmt.Errorf("vweb: ReadFile returned nil reader without error for %s", rel)
+			return nil, fmt.Errorf("vweb: ReadFile returned nil reader without error for %s", pagePath)
 		}
 		defer reader.Close()
 	}
@@ -361,19 +363,19 @@ func (T *ServerHandlerDynamic) getOrCreateExecutor(req *http.Request) (*refCount
 		f, err := os.OpenFile(fileAbs, os.O_RDONLY, 0)
 		if err != nil {
 			T.cleanupCacheEntry(pagePath)
-			return nil, classifyFileError(err, rel)
+			return nil, classifyFileError(err, pagePath)
 		}
 		fi, statErr := f.Stat()
 		if statErr != nil {
 			f.Close()
 			T.cleanupCacheEntry(pagePath)
-			return nil, classifyFileError(statErr, rel)
+			return nil, classifyFileError(statErr, pagePath)
 		}
 		// Open 之后的二次模式检查：Stat 与 Open 之间文件可能被替换为 FIFO/设备文件。
 		if !fi.Mode().IsRegular() {
 			f.Close()
 			T.cleanupCacheEntry(pagePath)
-			return nil, classifyFileError(errNotRegularFile, rel)
+			return nil, classifyFileError(errNotRegularFile, pagePath)
 		}
 		modeTime = fi.ModTime()
 		reader = f
@@ -642,7 +644,7 @@ func fileFirstLine(buf *bufio.Reader) (dynamicType []byte, err error) {
 }
 
 // executeWith 安全模式内部执行动态文件代码
-func (T *ServerHandlerDynamic) executeWith(exec DynamicTemplater, name string, bufw io.Writer, dock any) (stack []byte, err error) {
+func (T *ServerHandlerDynamic) executeWith(exec DynamicTemplater, name string, bufw io.Writer, dock Doter) (stack []byte, err error) {
 	if exec == nil {
 		return nil, errors.New("vweb: Parse the template content first and then call the Execute")
 	}
@@ -655,7 +657,7 @@ func (T *ServerHandlerDynamic) executeWith(exec DynamicTemplater, name string, b
 		}
 	}()
 
-	return nil, exec.Execute(name, bufw, dock)
+	return nil, exec.ExecuteContext(dock.Context(), name, bufw, dock)
 }
 
 // Close 关闭整个处理器缓存释放相关持有资源。
