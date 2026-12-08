@@ -1,4 +1,4 @@
-//go:build dynamic_yaegi2 || test
+//go:build dynamic_yaegi2 || general
 
 package dynamic
 

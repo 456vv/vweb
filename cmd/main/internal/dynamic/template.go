@@ -1,4 +1,4 @@
-//go:build dynamic_template || test
+//go:build dynamic_template || general
 
 package dynamic
 

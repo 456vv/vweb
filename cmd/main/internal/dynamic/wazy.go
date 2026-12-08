@@ -1,4 +1,4 @@
-//go:build dynamic_wazy || test
+//go:build dynamic_wazy || general
 
 package dynamic
 

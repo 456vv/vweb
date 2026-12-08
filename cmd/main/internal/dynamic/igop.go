@@ -1,4 +1,4 @@
-//go:build dynamic_igop
+//go:build dynamic_igop || general
 
 package dynamic
 

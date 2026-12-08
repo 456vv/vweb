@@ -1,4 +1,4 @@
-//go:build dynamic_wazero || test
+//go:build dynamic_wazero || general
 
 package dynamic
 
