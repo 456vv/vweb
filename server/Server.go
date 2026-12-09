@@ -508,6 +508,7 @@ type compiledForward struct {
 	rewriter     *vweb.ForwardRewriter
 	redirectCode int
 	end          bool
+	proxy        *proxyClient // 重写结果为绝对 URL 时使用的上游客户端；nil 表示不转发
 }
 
 // siteExtendInfo 一个站点的扩展信息。
@@ -515,6 +516,7 @@ type siteExtendInfo struct {
 	configMu     sync.RWMutex
 	configSite   *config.Site
 	forwards     map[string][]compiledForward
+	proxies      *proxySet
 	plugin       *plugin
 	dynamicCache *vmap.Map // 缓存动态文件对象
 	dynamicExt   map[string]struct{}
@@ -531,8 +533,8 @@ func (T *siteExtendInfo) snapshot() (conf *config.Site, forwards map[string][]co
 	return
 }
 
-// publish 整份替换配置和转发表。
-func (T *siteExtendInfo) publish(c *config.Site, forwards map[string][]compiledForward) {
+// publish 整份替换配置、转发表与代理集合，返回被替换掉的旧代理集合供回收。
+func (T *siteExtendInfo) publish(c *config.Site, forwards map[string][]compiledForward, ps *proxySet) *proxySet {
 	var extSet map[string]struct{}
 	if c != nil && len(c.Dynamic.Ext) > 0 {
 		extSet = make(map[string]struct{}, len(c.Dynamic.Ext))
@@ -547,10 +549,25 @@ func (T *siteExtendInfo) publish(c *config.Site, forwards map[string][]compiledF
 		}
 	}
 	T.configMu.Lock()
+	oldPS := T.proxies
 	T.configSite = c
 	T.forwards = forwards
+	T.proxies = ps
 	T.dynamicExt = extSet
 	T.configMu.Unlock()
+	return oldPS
+}
+
+// takeProxy 取出并清空站点的代理集合，用于站点下线时回收连接。
+func (T *siteExtendInfo) takeProxy() *proxySet {
+	if T == nil {
+		return nil
+	}
+	T.configMu.Lock()
+	ps := T.proxies
+	T.proxies = nil
+	T.configMu.Unlock()
+	return ps
 }
 
 func newSiteExtendInfo() *siteExtendInfo {
@@ -610,6 +627,10 @@ type Group struct {
 	config            *config.Config // 配置
 	configMu          sync.Mutex
 	closing           atomic.Bool
+
+	// def 是 Group 级默认代理集合（来自 Sites.Public.Proxy），
+	// 站点没有配置 Proxy 时作为回退。
+	def atomic.Pointer[proxySet]
 }
 
 func NewGroup() *Group {
@@ -784,7 +805,16 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 					}
 
 					urlPath = rpath
-
+					if vweb.ProxyIsTarget(urlPath) {
+						if fc.proxy == nil {
+							httpError(rw, conf.Directory.Root, conf.ErrorPage, "server: 转发规则未绑定可用的代理客户端", http.StatusBadGateway)
+							return
+						}
+						if ferr := fc.proxy.forward(rw, r, urlPath, conf); ferr != nil {
+							T.errorf("server: 转发 %s 失败：%v\n", urlPath, ferr)
+						}
+						return
+					}
 					if fc.end {
 						break
 					}
@@ -1046,8 +1076,8 @@ func (T *Group) updateExtInfo(cSite config.Site) {
 	})
 } // ← 关闭函数体（原代码缺少这个）
 
-// compileForwards 在配置加载时编译转发规则。
-func (T *Group) compileForwards(cSite *config.Site) map[string][]compiledForward {
+// compileForwards 在配置加载时编译转发规则，并把规则绑定到上游客户端。
+func (T *Group) compileForwards(cSite *config.Site, ps *proxySet) map[string][]compiledForward {
 	if cSite == nil || len(cSite.Forward) == 0 {
 		return nil
 	}
@@ -1075,10 +1105,18 @@ func (T *Group) compileForwards(cSite *config.Site) map[string][]compiledForward
 				T.errorf("server: host(%s) 进行重写URL规则编译发生错误：%s\n", host, err.Error())
 				continue
 			}
+
+			// RePath 显式写了非 http(s) 协议时不绑定代理，运行期也不会转发。
+			var pc *proxyClient
+			if !isExplicitNonHTTPTarget(fc.RePath) {
+				pc = ps.resolve(fc.Proxy)
+			}
+
 			rules = append(rules, compiledForward{
 				rewriter:     rewriter,
 				redirectCode: fc.RedirectCode,
 				end:          fc.End,
+				proxy:        pc,
 			})
 		}
 		if len(rules) > 0 {
@@ -1086,6 +1124,23 @@ func (T *Group) compileForwards(cSite *config.Site) map[string][]compiledForward
 		}
 	}
 	return out
+}
+
+// isExplicitNonHTTPTarget 判断重写模板是否显式使用了非 http(s) 协议。
+//
+// 只做静态判断：模板里没有协议前缀（相对路径、或依赖捕获组拼出协议）时
+// 一律视为可转发，由运行期 IsProxyTarget 决定。
+func isExplicitNonHTTPTarget(rePath string) bool {
+	s := strings.TrimSpace(rePath)
+	i := strings.Index(s, "://")
+	if i <= 0 {
+		return false
+	}
+	switch strings.ToLower(s[:i]) {
+	case "http", "https":
+		return false
+	}
+	return true
 }
 
 // 更新站点池或增加
@@ -1124,8 +1179,17 @@ func (T *Group) updateSitePoolAdd(cSite config.Site) {
 
 	oldConf, _, _ := se.snapshot()
 
-	// 配置和转发表一起发布，请求侧不会读到半新半旧。
-	se.publish(&cSite, T.compileForwards(&cSite))
+	// 先构建代理集合：compileForwards 需要把规则绑定到具体客户端。
+	ps, perr := newProxySet(cSite, T.def.Load(), T.errorf)
+	if perr != nil {
+		T.errorf("server: %s 站点 Proxy 配置存在错误：%v\n", cSite.Identity, perr)
+	}
+
+	// 配置、转发表、代理集合一起发布，请求侧不会读到半新半旧。
+	oldPS := se.publish(&cSite, T.compileForwards(&cSite, ps), ps)
+	if oldPS != nil && oldPS != ps {
+		oldPS.close()
+	}
 
 	if oldConf != nil && (!reflect.DeepEqual(oldConf.Directory, cSite.Directory) || !reflect.DeepEqual(oldConf.Dynamic, cSite.Dynamic)) {
 		closeDynamicCache(se)
@@ -1172,6 +1236,9 @@ func (T *Group) updateSitePoolDel(siteEffectiveIdent, siteEffectiveHosts []strin
 			se := getSiteExtend(site)
 			if se == nil {
 				return true
+			}
+			if ps := se.takeProxy(); ps != nil {
+				ps.close()
 			}
 			plugin := se.plugin
 			plugin.http.Range(func(name, client any) bool {
@@ -1233,6 +1300,7 @@ func (T *Group) updateConfigSites(conf config.Sites) error {
 			cSite.Plugin.RPC = maps.Clone(cSite.Plugin.RPC)
 			cSite.Plugin.HTTP = maps.Clone(cSite.Plugin.HTTP)
 			cSite.Forward = maps.Clone(cSite.Forward)
+			cSite.Proxy = maps.Clone(cSite.Proxy)
 			// 复制公共  Session 配置
 			if cSite.Session.PublicName != "" && !conf.Public.ConfigSiteSession(&cSite.Session, nil) {
 				T.errorf("server: %s 站点的私有Session与公共Session合并失败\n", cSite.Identity)
@@ -1274,6 +1342,17 @@ func (T *Group) updateConfigSites(conf config.Sites) error {
 						continue
 					}
 					T.errorf("server: %s 站点的 Forward %s 合并失败\n", cSite.Identity, name)
+				}
+			}
+
+			// 复制公共 Proxy 配置（含 Protocols 切片与 TLS 指针，需深拷贝）
+			for name, pProxy := range cSite.Proxy {
+				if pProxy.PublicName != "" {
+					if conf.Public.ConfigSiteProxy(&pProxy, nil) {
+						cSite.Proxy[name] = pProxy
+						continue
+					}
+					T.errorf("server: %s 站点的 Proxy %s 合并失败\n", cSite.Identity, name)
 				}
 			}
 
@@ -1578,11 +1657,17 @@ func (T *Group) updateConfigLocked(conf *config.Config) error {
 		return nil
 	}
 	var firstErr error
+	// 默认代理集合先就绪，站点构建代理时作为回退。
+	oldDefaultProxy := T.updateDefaultProxy(conf.Sites.Public.Proxy)
 	if err := T.updateConfigSites(conf.Sites); err != nil {
 		firstErr = err
 		T.errorf("server: 更新站点配置失败：%v", err)
 	}
 	T.updateConfigServers(conf.Servers)
+	// 站点已换用新集合，旧 Transport 只回收空闲连接，正在处理的请求不受影响。
+	if oldDefaultProxy != nil {
+		oldDefaultProxy.close()
+	}
 	return firstErr
 }
 
@@ -1711,6 +1796,11 @@ func (T *Group) Close() error {
 			T.errorf("server: 等待会话 Defer 超过 %s，放弃等待\n", sessionFreeWaitTimeout)
 		}
 		sitePool.Close()
+	}
+
+	// 代理回收：只关空闲连接，正在处理的请求仍可用旧 Transport 跑完。
+	if ps := T.def.Swap(nil); ps != nil {
+		ps.close()
 	}
 
 	T.configMu.Lock()

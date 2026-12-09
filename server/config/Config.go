@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,7 +19,6 @@ import (
 	"time"
 
 	"github.com/456vv/vconnpool/v3"
-	"github.com/456vv/verror"
 	"github.com/456vv/vweb/v3"
 	"github.com/456vv/vweb/v3/builtin"
 	"github.com/goccy/go-yaml"
@@ -81,6 +79,7 @@ type SiteForward struct {
 	RePath       string   `yaml:"RePath"`       // 重写路径
 	RedirectCode int      `yaml:"RedirectCode"` // 重定向状态码，默认不转向
 	End          bool     `yaml:"End"`          // 不进行二次匹配/转发
+	Proxy        string   `yaml:"Proxy"`        // 引用站点 Proxy 集合中的名字，空=default
 	// forwardWriter 为运行时状态，不属于持久化配置；合并公共配置时不应共享该指针。
 	forwardWriter *vweb.ForwardRewriter
 }
@@ -180,6 +179,190 @@ func (T *SitePlugin) ConfigPluginHTTPClient(c *vweb.PluginHTTPClient) error {
 
 func (T *SitePlugin) ConfigPluginRPCClient(c *vweb.PluginRPCClient) error {
 	return configRPCClient(c, T)
+}
+
+// SiteProxy 一个上游代理客户端配置。
+//
+// 一个 SiteProxy 对应一个可复用的传输层实例（连接池），可被同站点的多条
+// Forward 规则通过名字引用；未指定名字时使用站点里的 "default"。
+// 字段语义与 SitePlugin 的 HTTP 段保持一致，便于运维理解。
+type SiteProxy struct {
+	// 引用 Sites.Public.Proxy 模板；引用后本结构中的非零字段仍然优先。
+	PublicName string `yaml:"PublicName"`
+
+	// ---------- 上游形态 ----------
+	// Addr 非空表示"固定上游"：无论 RePath 写出什么主机，都连到 Addr。
+	// 为空时以 RePath 重写出的绝对 URL 为准（常规用法）。
+	Addr string `yaml:"Addr"`
+	// Scheme 仅在 Addr 非空时用于补全协议，默认 http。
+	Scheme string `yaml:"Scheme"`
+	// Protocols 上游协议集合：空 = http1+http2；可选 http1、http2、h2c、http3。
+	// h2c 为明文 HTTP/2（先验知识，无降级）；http3 需要 https 上游。
+	Protocols []string `yaml:"Protocols"`
+
+	// ---------- 传输层 ----------
+	ProxyURL               string         `yaml:"ProxyURL"`               // 代理 URL（可含用户密码或 socks5），空=环境代理
+	LocalAddr              string         `yaml:"LocalAddr"`              // 本地拨号 IP
+	Timeout                int64          `yaml:"Timeout"`                // 拨号超时（毫秒）
+	KeepAlive              int64          `yaml:"KeepAlive"`              // 连接保活间隔（毫秒）
+	FallbackDelay          int64          `yaml:"FallbackDelay"`          // 双栈回退延时（毫秒）
+	TLS                    *SitePluginTLS `yaml:"TLS"`                    // 上游 TLS
+	TLSHandshakeTimeout    int64          `yaml:"TLSHandshakeTimeout"`    // 握手超时（毫秒）
+	DisableKeepAlives      bool           `yaml:"DisableKeepAlives"`      // 禁止长连接
+	DisableCompression     bool           `yaml:"DisableCompression"`     // 禁止压缩
+	MaxIdleConns           int            `yaml:"MaxIdleConns"`           // 全局最大空闲连接
+	MaxIdleConnsPerHost    int            `yaml:"MaxIdleConnsPerHost"`    // 每个主机最大空闲连接
+	MaxConnsPerHost        int            `yaml:"MaxConnsPerHost"`        // 每个主机最大连接
+	IdleConnTimeout        int64          `yaml:"IdleConnTimeout"`        // 空闲连接超时（毫秒）
+	ResponseHeaderTimeout  int64          `yaml:"ResponseHeaderTimeout"`  // 响应头超时（毫秒）
+	ExpectContinueTimeout  int64          `yaml:"ExpectContinueTimeout"`  // 100-continue 超时（毫秒）
+	MaxResponseHeaderBytes int64          `yaml:"MaxResponseHeaderBytes"` // 响应标头大小限制（字节）
+	ReadBufferSize         int            `yaml:"ReadBufferSize"`         // 读缓冲大小
+	WriteBufferSize        int            `yaml:"WriteBufferSize"`        // 写缓冲大小
+	ForceAttemptHTTP2      bool           `yaml:"ForceAttemptHTTP2"`      // 自定义 TLS/Dial 时仍尝试 HTTP/2
+
+	// ---------- 转发策略 ----------
+	HostMode         string `yaml:"HostMode"`         // preserve|target，默认 target
+	DisableForwarded bool   `yaml:"DisableForwarded"` // 关闭 X-Forwarded-* 补全
+	DisableErrorPage bool   `yaml:"DisableErrorPage"` // 失败时不使用站点错误页
+	MaxBodySize      int64  `yaml:"MaxBodySize"`      // 请求体上限（字节），0=不限
+}
+
+// clone 深拷贝，避免多个站点共享 Protocols/TLS 等引用类型。
+func (T *SiteProxy) clone() *SiteProxy {
+	if T == nil {
+		return nil
+	}
+	cp := *T
+	if len(T.Protocols) > 0 {
+		cp.Protocols = append([]string(nil), T.Protocols...)
+	}
+	if T.TLS != nil {
+		cp.TLS = T.TLS.clone()
+	}
+	return &cp
+}
+
+// HostModeValue 返回解析后的 HostMode；非法值回落到 target（构造期会另行报错）。
+func (T *SiteProxy) HostModeValue() vweb.HostMode {
+	if T == nil {
+		return vweb.HostModeTarget
+	}
+	m, err := vweb.ParseHostMode(T.HostMode)
+	if err != nil {
+		return vweb.HostModeTarget
+	}
+	return m
+}
+
+// ForwardedValue 是否补 X-Forwarded-*，默认开启。
+func (T *SiteProxy) ForwardedValue() bool {
+	return T == nil || !T.DisableForwarded
+}
+
+// ErrorPageEnabled 失败时是否使用站点错误页，默认开启。
+func (T *SiteProxy) ErrorPageEnabled() bool {
+	return T == nil || !T.DisableErrorPage
+}
+
+// proxyProtocols 是解析后的协议集合。
+type proxyProtocols struct {
+	http1 bool
+	http2 bool
+	h2c   bool
+	h3    bool
+}
+
+func (T *SiteProxy) protocolSet() (proxyProtocols, error) {
+	var p proxyProtocols
+	if T == nil || len(T.Protocols) == 0 {
+		p.http1, p.http2 = true, true
+		return p, nil
+	}
+	for _, raw := range T.Protocols {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "":
+			continue
+		case "http1", "http/1", "http/1.1", "h1":
+			p.http1 = true
+		case "http2", "http/2", "h2":
+			p.http2 = true
+		case "h2c":
+			p.h2c = true
+		case "http3", "http/3", "h3":
+			p.h3 = true
+		default:
+			return p, fmt.Errorf("ConfigSiteProxy.Protocols: 未知协议 %q（可选 http1/http2/h2c/http3）", raw)
+		}
+	}
+	if p.h2c && (p.http1 || p.http2 || p.h3) {
+		return p, fmt.Errorf("ConfigSiteProxy.Protocols: h2c 不能与 http1/http2/http3 组合（明文 HTTP/2 无降级能力，需要单独一个代理）")
+	}
+	if p.h3 && (p.http1 || p.http2 || p.h2c) {
+		return p, fmt.Errorf("ConfigSiteProxy.Protocols: http3 不能与其它协议组合（QUIC 与 TCP 传输层互斥）")
+	}
+	if !p.http1 && !p.http2 && !p.h2c && !p.h3 {
+		return p, fmt.Errorf("ConfigSiteProxy.Protocols: 未指定有效协议")
+	}
+	return p, nil
+}
+
+// ConfigProxyTransport 按配置构造上游传输层。
+//
+// 返回值可直接用于 vweb.ProxyTransport；同一份配置多次调用会得到互不共享
+// TLS 配置与缓冲区的独立实例，可安全替换旧实例。
+func (T *SiteProxy) ConfigProxyTransport() (vweb.ProxyTransport, error) {
+	protos, err := T.protocolSet()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := vweb.ParseHostMode(T.HostMode); err != nil {
+		return nil, fmt.Errorf("ConfigSiteProxy.HostMode(%s): %w", T.HostMode, err)
+	}
+
+	tlsConfig, err := T.TLS.TLSClientConfig()
+	if err != nil {
+		return nil, err
+	}
+
+	if protos.h3 {
+		// QUIC 要求 TLS，http:// 上游会在 RoundTrip 时报错，属预期行为。
+		return newHTTP3Transport(T, tlsConfig), nil
+	}
+
+	return newHTTPTransport(T, protos, tlsConfig)
+}
+
+// newProxyDialer 按配置构造拨号器；未配置拨号相关字段时返回 nil，沿用 DefaultTransport。
+func newProxyDialer(conf *SiteProxy) (*net.Dialer, error) {
+	if conf.LocalAddr == "" && conf.Timeout <= 0 && conf.KeepAlive <= 0 && conf.FallbackDelay <= 0 {
+		return nil, nil
+	}
+	d := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	if conf.Timeout > 0 {
+		d.Timeout = millis(conf.Timeout)
+	}
+	if conf.KeepAlive > 0 {
+		d.KeepAlive = millis(conf.KeepAlive)
+	}
+	if conf.FallbackDelay > 0 {
+		d.FallbackDelay = millis(conf.FallbackDelay)
+	}
+	if conf.LocalAddr != "" {
+		addr := conf.LocalAddr
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			addr = net.JoinHostPort(addr, "0")
+		}
+		tcpAddr, err := net.ResolveTCPAddr("tcp", addr)
+		if err != nil {
+			return nil, fmt.Errorf("ConfigSiteProxy.LocalAddr 地址无法解析(%s): %w", conf.LocalAddr, err)
+		}
+		d.LocalAddr = tcpAddr
+	}
+	return d, nil
 }
 
 // SitePlugins 配置-插件
@@ -365,6 +548,7 @@ type Site struct {
 
 	Host      []string                `yaml:"Host"`      // 域名绑定
 	Forward   map[string]SiteForwards `yaml:"Forward"`   // 转发
+	Proxy     map[string]SiteProxy    `yaml:"Proxy"`     // 上游代理（可被 Forward 规则按名字引用）
 	Plugin    SitePlugins             `yaml:"Plugin"`    // 插件
 	Directory SiteDirectory           `yaml:"Directory"` // 目录
 
@@ -384,6 +568,7 @@ type SitePublic struct {
 	Session map[string]SiteSession  `yaml:"Session"`
 	Plugin  SitePlugins             `yaml:"Plugin"`
 	Forward map[string]SiteForwards `yaml:"Forward"`
+	Proxy   map[string]SiteProxy    `yaml:"Proxy"`
 	Dynamic map[string]SiteDynamic  `yaml:"Dynamic"`
 }
 
@@ -480,6 +665,30 @@ func (T *SitePublic) ConfigSiteDynamic(origin *SiteDynamic, handle HandleFunc) b
 	var nc SiteDynamic
 	if publicCopy(&nc, &c, origin, handle) {
 		*origin = nc
+		return true
+	}
+	return false
+}
+
+// ConfigSiteProxy 将公共 Proxy 配置合并到 origin（公共为底，origin 非零字段覆盖）。
+//
+// 合并前会深拷贝公共配置，避免站点之间共享 Protocols/TLS 引用。
+// 未找到或参数非法时返回 false。
+func (T *SitePublic) ConfigSiteProxy(origin *SiteProxy, handle HandleFunc) bool {
+	if T == nil || origin == nil || origin.PublicName == "" {
+		return false
+	}
+	if T.Proxy == nil {
+		return false
+	}
+	c, ok := T.Proxy[origin.PublicName]
+	if !ok {
+		return false
+	}
+
+	cCloned := c.clone()
+	if builtin.CopyStructDeep(cCloned, origin, configExclude(handle)) == nil {
+		*origin = *cCloned
 		return true
 	}
 	return false
@@ -975,62 +1184,9 @@ func configHTTPClient(c *vweb.PluginHTTPClient, conf *SitePlugin) error {
 
 	// ---------- TLS 配置 ----------
 	// 只要 conf.TLS 非空就创建配置（原逻辑强制要求 ServerName 非空，导致其他 TLS 字段失效）。
-	var tlsConfig *tls.Config
-	if conf.TLS != nil {
-		tlsConfig = &tls.Config{
-			ServerName:         conf.TLS.ServerName,
-			InsecureSkipVerify: conf.TLS.InsecureSkipVerify,
-		}
-
-		// 正确复制切片：使用 append 分配独立底层数组，避免 copy 在 nil 切片上失效，以及数据竞争。
-		if len(conf.TLS.NextProtos) > 0 {
-			tlsConfig.NextProtos = append([]string(nil), conf.TLS.NextProtos...)
-		}
-		if len(conf.TLS.CipherSuites) > 0 {
-			tlsConfig.CipherSuites = append([]uint16(nil), conf.TLS.CipherSuites...)
-		}
-		// CipherSuites 为 nil 时由 crypto/tls 使用内部默认安全套件，无需显式赋值。
-		if len(conf.TLS.CurvePreferences) > 0 {
-			tlsConfig.CurvePreferences = append([]tls.CurveID(nil), conf.TLS.CurvePreferences...)
-		}
-
-		// ClientSessionCache：仅正数时启用；0 或负数均不创建缓存。
-		if conf.TLS.ClientSessionCache > 0 {
-			tlsConfig.ClientSessionCache = tls.NewLRUClientSessionCache(conf.TLS.ClientSessionCache)
-		}
-
-		// 根证书池：优先使用系统证书，并 Clone 后再追加用户证书，避免修改全局系统池导致并发问题。
-		if sysPool, err := x509.SystemCertPool(); err == nil && sysPool != nil {
-			tlsConfig.RootCAs = sysPool.Clone()
-		} else {
-			tlsConfig.RootCAs = x509.NewCertPool()
-		}
-
-		for _, filename := range conf.TLS.RootCAs {
-			caData, err := os.ReadFile(filename)
-			if err != nil {
-				return verror.TrackErrorf("%s: %s", filename, err.Error())
-			}
-
-			// 扩展名大小写不敏感，兼容 Windows / macOS / Linux 文件系统差异。
-			ext := strings.ToLower(filepath.Ext(filename))
-			switch ext {
-			case ".cer":
-				certificates, err := x509.ParseCertificates(caData)
-				if err != nil {
-					return fmt.Errorf("%s: %s", filename, err.Error())
-				}
-				for _, cert := range certificates {
-					tlsConfig.RootCAs.AddCert(cert)
-				}
-			case ".pem", ".crt":
-				if !tlsConfig.RootCAs.AppendCertsFromPEM(caData) {
-					return fmt.Errorf("%s: not a valid PEM format", filename)
-				}
-			default:
-				return fmt.Errorf("TLS.RootCAs[\"%s\"]: unsupported file type, only \".cer/.crt/.pem\" are supported", filename)
-			}
-		}
+	tlsConfig, err := conf.TLS.TLSClientConfig()
+	if err != nil {
+		return err
 	}
 	c.Tr.TLSClientConfig = tlsConfig
 

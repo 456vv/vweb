@@ -2,10 +2,8 @@ package vweb
 
 import (
 	"errors"
-	"io"
 	"net"
 	"net/http"
-	"strings"
 )
 
 // PluginHTTP http插件接口
@@ -73,49 +71,10 @@ func (T *pluginHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusGatewayTimeout)
 		return
 	}
-	// 写入header标头
-	rh := resp.Header
-	wh := w.Header()
-	// 删除服务器默认增加的标头，避免泄露默认 Server/Content-Type
-	wh.Del("Content-Type")
-	wh.Del("Server")
-	removeHopHeaders(rh) // 响应侧也剥离逐跳标头
-	for key, values := range rh {
-		for _, value := range values {
-			wh.Add(key, value)
-		}
-	}
-	// 写入状态码
-	w.WriteHeader(resp.StatusCode)
-	// 写入body数据
-	body := resp.Body
-	defer body.Close()
-	// io.Copy(rw, body)
-	flush, canFlush := w.(http.Flusher)
-
-	bufp := copyBufPool.Get().(*[]byte)
-	p := *bufp
-	defer copyBufPool.Put(bufp)
-	for {
-		nr, er := body.Read(p)
-		if nr > 0 {
-			nw, ew := w.Write(p[:nr])
-			if ew != nil || nr != nw {
-				// 写失败或短写：客户端很可能已断开，或上游截断
-				break
-			}
-			if canFlush {
-				flush.Flush()
-			}
-		}
-		if er != nil {
-			// io.EOF 是正常结束；其它错误是上游读取失败
-			if er != io.EOF {
-				// 保持沉默或按需记录，避免刷屏；此处不做日志以维持原行为。
-				_ = er
-			}
-			break
-		}
+	// 剥离逐跳标头、补 Trailer 声明并流式写回（与 serveHTTP 的转发共用实现）。
+	if err := ProxyWriteResponse(w, resp); err != nil {
+		// 写失败通常是客户端已断开或上游截断，保持沉默避免刷屏。
+		_ = err
 	}
 }
 
@@ -126,7 +85,9 @@ func (T *pluginHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //	err error                  错误
 func (T *pluginHTTP) RoundTrip(r *http.Request) (resp *http.Response, err error) {
 	outreq := r.Clone(r.Context())
-	removeHopHeaders(outreq.Header)
+	// 服务端请求的 RequestURI 对客户端请求无意义；清掉以免日后换成 http.Client 时踩坑。
+	outreq.RequestURI = ""
+	RemoveHopHeaders(outreq.Header)
 	// 由于req中的URL不完整，需要补充
 	T.fillCompleteURL(outreq)
 	return T.tr.RoundTrip(outreq)
@@ -168,24 +129,4 @@ func (T *pluginHTTP) CloseIdleConnections() {
 //	rt http.RoundTripper            新代理
 func (T *pluginHTTP) RegisterProtocol(scheme string, rt http.RoundTripper) {
 	T.tr.RegisterProtocol(scheme, rt)
-}
-
-// hopHeaders 是不应在代理间转发的逐跳标头（RFC 7230 §6.1）。
-var hopHeaders = []string{
-	"Connection", "Proxy-Connection", "Keep-Alive",
-	"Proxy-Authenticate", "Proxy-Authorization",
-	"Te", "Trailer", "Transfer-Encoding", "Upgrade",
-}
-
-func removeHopHeaders(h http.Header) {
-	for _, c := range h.Values("Connection") {
-		for _, f := range strings.Split(c, ",") {
-			if f = strings.TrimSpace(f); f != "" {
-				h.Del(f)
-			}
-		}
-	}
-	for _, k := range hopHeaders {
-		h.Del(k)
-	}
 }

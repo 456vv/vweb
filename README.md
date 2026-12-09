@@ -194,9 +194,24 @@ vweb/
                 "Path": ["^/api/(.*)$"],
                 "RePath": "/gateway/$1",
                 "End": true
+              },
+              {
+                "Status": true,
+                "Path": ["^/ext/(.*)$"],
+                "RePath": "http://api.internal/$1",
+                "End": true,
+                "Proxy": "default"
               }
             ]
           }
+        },
+        "Proxy": {
+          "default": {
+            "Protocols": ["http1", "http2"],
+            "ResponseHeaderTimeout": 30000,
+            "MaxIdleConnsPerHost": 32
+          },
+          "grpc": { "Protocols": ["h2c"] }
         },
         "Plugin": {
           "HTTP": {
@@ -333,6 +348,27 @@ http.ListenAndServe(":8080", p)
 ```
 
 > `pluginHTTP` 会剥离逐跳标头（`Connection` / `Keep-Alive` / `Transfer-Encoding` 等），`RoundTrip` 使用请求自身的 context，可被上层路由异步调用。
+
+### 上游代理（`Proxy`）
+
+`Forward` 的 `RePath` 重写成 http/https 绝对 URL 时，请求会被反向代理到该上游，并在响应返回后写回客户端。
+
+三级配置，逐级覆盖：`Sites.Public.Proxy` → `Site.Proxy` → `Forward.List[].Proxy`。
+规则层按名字引用站点层条目，名字为空或不存在时使用 `default`；条目可用 `PublicName` 引用公共模板。
+
+| 配置 | 说明 |
+|---|---|
+| `Protocols` | `http1` / `http2`（默认两者都开，https 下自动 ALPN）/ `h2c`（明文 HTTP/2，必须单独占用一个代理，不能与 http1/http2 组合）/ `http3`（QUIC，需要 https 上游） |
+| `Addr` / `Scheme` | 非空表示"固定上游"，覆盖 RePath 里的主机；为空则以绝对 URL 为准 |
+| `HostMode` | `target`（默认，Host 用上游）/ `preserve`（透传客户端 Host） |
+| `DisableForwarded` | 关闭 `X-Forwarded-For/Proto/Host` 补全（默认开启，追加而非覆盖） |
+| `DisableErrorPage` | 失败时不使用站点 `ErrorPage`，直接回纯文本 |
+| `MaxBodySize` | 请求体上限（字节），0 表示不限；超限返回 413 |
+| 传输层字段 | 与 `SitePlugin` 的 HTTP 段一致（`ProxyURL`、超时、连接数、`TLS`、`ForceAttemptHTTP2` 等）；默认以 `http.DefaultTransport` 为底，不会出现"零值 Transport 无超时、不走环境代理"的问题 |
+
+> 重写结果只要是被 `ProxyIsTarget` 认可的 http/https 绝对 URL，即使规则 `End: false` 也会走代理，不再落到静态文件查找。
+> `Upgrade` 请求（WebSocket 等）在响应为 101 时自动 Hijack 并双向透传；`Trailer` 会被透传（gRPC 依赖此行为）。
+> 热重载替换代理配置时，旧 Transport 只回收空闲连接，正在处理的请求不受影响。
 
 ---
 
