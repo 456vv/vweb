@@ -492,7 +492,8 @@ func (T *SiteDirectory) RootDir(upath string) string {
 		pos := strings.LastIndex(v, separator)
 		if pos >= 0 && strings.HasPrefix(p+separator, separator+v[pos+1:]+separator) {
 			if pos == 0 {
-				continue
+				//	continue
+				pos++
 			}
 			root = v[:pos]
 			// Windows 下 "D:\static" 取到的 "D:" 是盘符相对路径，补成 "D:\"。
