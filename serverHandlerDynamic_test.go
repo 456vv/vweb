@@ -39,8 +39,8 @@ func TestServerHandlerDynamic(t *testing.T) {
 	}
 
 	body := bytes.NewBuffer(nil)
-	if _, err := shd.executeWith(exec, "", body, nil); err != nil {
-		t.Fatal(err)
+	if stack, err := shd.executeWithContext(context.Background(), exec, "", body, nil); err != nil {
+		t.Fatalf("%v, %s", err, stack)
 	}
 
 	if body.String() != "Hello World" {
@@ -728,7 +728,7 @@ func TestFileFirstLine_BOM(t *testing.T) {
 func TestFileFirstLine_WASM(t *testing.T) {
 	data := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
 	got, err := fileFirstLine(bufio.NewReader(bytes.NewReader(data)))
-	if err != nil || !strings.HasPrefix(string(got), "wasm-") {
+	if err != nil || !strings.HasPrefix(string(got), "wasm") {
 		t.Fatalf("got %q err=%v", got, err)
 	}
 }

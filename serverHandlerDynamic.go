@@ -270,7 +270,7 @@ func (T *ServerHandlerDynamic) ServeHTTP(rw http.ResponseWriter, req *http.Reque
 	dock := T.prepareDot(rw, req)
 	defer dock.Close()
 	callName := entryname(req.URL.Path)
-	if stack, err := T.executeWith(tplExec, callName, body, dock); err != nil {
+	if stack, err := T.executeWithContext(dock.Context(), tplExec, callName, body, dock); err != nil {
 		T.logf("执行模板错误 %s: \n%v\n", req.URL.Path, err)
 		if stack != nil {
 			T.logln(string(stack))
@@ -641,7 +641,7 @@ func fileFirstLine(buf *bufio.Reader) (dynamicType []byte, err error) {
 }
 
 // executeWith 安全模式内部执行动态文件代码
-func (T *ServerHandlerDynamic) executeWith(exec DynamicTemplater, name string, bufw io.Writer, dock Doter) (stack []byte, err error) {
+func (T *ServerHandlerDynamic) executeWithContext(ctx context.Context, exec DynamicTemplater, name string, bufw io.Writer, dock Doter) (stack []byte, err error) {
 	if exec == nil {
 		return nil, errors.New("vweb: Parse the template content first and then call the Execute")
 	}
@@ -653,8 +653,7 @@ func (T *ServerHandlerDynamic) executeWith(exec DynamicTemplater, name string, b
 			err = fmt.Errorf("vweb: Dynamic code execute error. %v", e)
 		}
 	}()
-
-	return nil, exec.ExecuteContext(dock.Context(), name, bufw, dock)
+	return nil, exec.ExecuteContext(ctx, name, bufw, dock)
 }
 
 // Close 关闭整个处理器缓存释放相关持有资源。

@@ -81,11 +81,8 @@ func ProxyParseTarget(rawurl, rawQuery string) (*url.URL, error) {
 	u.Fragment = ""
 	u.RawFragment = ""
 
-	if rawQuery != "" {
-		if u.RawQuery != "" {
-			u.RawQuery += "&"
-		}
-		u.RawQuery += rawQuery
+	if u.RawQuery == "" && rawQuery != "" {
+		u.RawQuery = rawQuery
 	}
 	return u, nil
 }
