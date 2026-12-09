@@ -9,10 +9,6 @@ import (
 var dynamicList = make(map[string]func() vweb.DynamicTemplater)
 
 func Module(name string) (vweb.DynamicTemplater, error) {
-	switch name {
-	case "wasm", "wasm-01000000", "wasm-02000000":
-		name = "wasm"
-	}
 	if d, ok := dynamicList[name]; ok {
 		return d(), nil
 	}

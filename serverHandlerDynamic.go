@@ -593,7 +593,7 @@ func entryname(name string) string {
 
 // fileFirstLine 读取并判定首行格式作为解析引擎标志（去除 BOM 及处理 WASM 字节码特例）。
 func fileFirstLine(buf *bufio.Reader) (dynamicType []byte, err error) {
-	h, peekErr := buf.Peek(8)
+	h, peekErr := buf.Peek(4)
 	if peekErr != nil && peekErr != io.EOF && peekErr != bufio.ErrBufferFull {
 		return nil, fmt.Errorf("vweb: Failed to peek file header: %w", peekErr)
 	}
@@ -603,18 +603,15 @@ func fileFirstLine(buf *bufio.Reader) (dynamicType []byte, err error) {
 		if _, err = buf.Discard(3); err != nil {
 			return nil, fmt.Errorf("vweb: Failed to discard BOM: %w", err)
 		}
-		h, peekErr = buf.Peek(8)
+		h, peekErr = buf.Peek(4)
 		if peekErr != nil && peekErr != io.EOF && peekErr != bufio.ErrBufferFull {
 			return nil, fmt.Errorf("vweb: Failed to peek file header after BOM: %w", peekErr)
 		}
 	}
 
-	// WASM 文件：00 61 73 6D 01 00 00 00
+	// WASM 文件：00 61 73 6D
 	// h 长度不足 4 字节时不做切片比较，避免越界 panic。
 	if len(h) >= 4 && bytes.Equal(h[:4], wasmMagic) {
-		if len(h) >= 8 {
-			return fmt.Appendf(nil, "wasm-%0x", h[4:8]), nil
-		}
 		return []byte("wasm"), nil
 	}
 
