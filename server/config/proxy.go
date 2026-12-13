@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/456vv/verror"
-	"github.com/456vv/vweb/v3"
 	"github.com/quic-go/quic-go/http3"
 )
 
@@ -82,7 +81,7 @@ func (T *SitePluginTLS) TLSClientConfig() (*tls.Config, error) {
 }
 
 // newHTTPTransport 构造 http1/http2/h2c 的上游传输层。
-func newHTTPTransport(conf *SiteProxy, protos proxyProtocols, tlsConfig *tls.Config) (*http.Transport, error) {
+func newHTTPTransport(conf *SiteProxy, protos proxyProtocols, tlsConfig *tls.Config) (http.RoundTripper, error) {
 	var tr *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 		// Clone 自带 ProxyFromEnvironment 与 30s 拨号超时，避免"零值 Transport 无超时"。
@@ -163,7 +162,7 @@ func newHTTPTransport(conf *SiteProxy, protos proxyProtocols, tlsConfig *tls.Con
 }
 
 // newHTTP3Transport 构造基于 QUIC 的 HTTP/3 传输层。
-func newHTTP3Transport(conf *SiteProxy, tlsConfig *tls.Config) vweb.ProxyTransport {
+func newHTTP3Transport(conf *SiteProxy, tlsConfig *tls.Config) http.RoundTripper {
 	tr := &http3.Transport{
 		TLSClientConfig:    tlsConfig,
 		DisableCompression: conf.DisableCompression,

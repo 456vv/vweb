@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,19 +10,31 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/456vv/vweb/v3"
+	"github.com/456vv/vweb/v3/proxy"
 	"github.com/456vv/vweb/v3/server/config"
 )
 
-// defaultProxyName 是站点 Proxy 集合里的默认条目名。
-const defaultProxyName = "default"
+// proxyNameConfigured 判断名字是否在配置 map 中显式出现（与 newProxySet 的 TrimSpace
+// 规范化一致：配置键 " default " 也会被识别为 "default"）。
+func proxyNameConfigured(m map[string]config.SiteProxy, name string) bool {
+	if _, ok := m[name]; ok {
+		return true
+	}
+	for k := range m {
+		if strings.TrimSpace(k) == name {
+			return true
+		}
+	}
+	return false
+}
 
 // proxyClient 一个已构建好的上游客户端；发布后只读，可被并发使用。
 type proxyClient struct {
 	name   string
-	rt     vweb.ProxyTransport
+	rt     http.RoundTripper
 	conf   config.SiteProxy
 	logger func(format string, args ...any)
+	tun    *tunnelDialer // 隧道拨号器；构建成功的客户端恒非 nil（配置无独立 Tunnel 开关，隧道能力由 ProxyURL 决定）
 }
 
 func newProxyClient(name string, conf config.SiteProxy) (*proxyClient, error) {
@@ -29,7 +42,11 @@ func newProxyClient(name string, conf config.SiteProxy) (*proxyClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("server: 代理 %q 配置无效: %w", name, err)
 	}
-	return &proxyClient{name: name, rt: rt, conf: conf}, nil
+	c := &proxyClient{name: name, rt: rt, conf: conf}
+	if c.tun, err = newTunnelDialer(&conf); err != nil {
+		return nil, fmt.Errorf("server: 代理 %q 隧道配置无效: %w", name, err)
+	}
+	return c, nil
 }
 
 func (c *proxyClient) log(format string, args ...any) {
@@ -47,15 +64,13 @@ type proxySet struct {
 
 // resolve 按名字取客户端；名字为空或未注册时回落到默认。
 func (T *proxySet) resolve(name string) *proxyClient {
-	if T == nil {
-		return nil
+	if c, ok := T.byName[name]; ok && c != nil {
+		return c
 	}
-	if name != "" {
-		if c, ok := T.byName[name]; ok && c != nil {
-			return c
-		}
+	if name == "" {
+		return T.def
 	}
-	return T.def
+	return nil
 }
 
 // close 回收集合内所有客户端的空闲连接。
@@ -72,7 +87,10 @@ func (T *proxySet) close() {
 			return
 		}
 		seen[c] = struct{}{}
-		vweb.ProxyCloseIdle(c.rt)
+
+		if c, ok := c.rt.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
 	}
 	closeOne(T.def)
 	for _, c := range T.byName {
@@ -81,33 +99,10 @@ func (T *proxySet) close() {
 }
 
 // newProxySet 构建站点级代理集合。
-//
-//   - 站点未配置 Proxy 时直接沿用 fb（可为 nil）。
-//   - 单个条目构建失败只记录错误并跳过，不影响其它条目。
-//   - 默认条目缺失或构建失败时回落到 fb.def；仍为空则构造内置默认，
-//     保证站点在没写 Proxy 配置时也能转发。
-func newProxySet(cSite config.Site, fb *proxySet, logf func(format string, args ...any)) (*proxySet, error) {
-	if len(cSite.Proxy) == 0 {
-		if fb != nil {
-			return fb, nil
-		}
-		// 没有可用的回退时构造内置默认，保证"重写到绝对 URL"始终能转发。
-		c, err := newProxyClient(defaultProxyName, config.SiteProxy{})
-		if err != nil {
-			return nil, err
-		}
-		c.logger = logf
-		return &proxySet{def: c, byName: map[string]*proxyClient{defaultProxyName: c}}, nil
-	}
-
-	ps := &proxySet{byName: make(map[string]*proxyClient, len(cSite.Proxy))}
+func newProxySet(siteProxy map[string]config.SiteProxy, logf func(format string, args ...any)) (*proxySet, error) {
+	ps := &proxySet{byName: make(map[string]*proxyClient, len(siteProxy))}
 	var errs []error
-	for name, conf := range cSite.Proxy {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			errs = append(errs, errors.New("server: Proxy 配置出现空名字，已跳过"))
-			continue
-		}
+	for name, conf := range siteProxy {
 		c, err := newProxyClient(name, conf)
 		if err != nil {
 			errs = append(errs, err)
@@ -115,47 +110,21 @@ func newProxySet(cSite config.Site, fb *proxySet, logf func(format string, args 
 		}
 		c.logger = logf
 		ps.byName[name] = c
-		if name == defaultProxyName {
-			ps.def = c
-		}
 	}
-
-	if ps.def == nil && fb != nil {
-		ps.def = fb.def
-	}
-	if ps.def == nil {
-		c, err := newProxyClient(defaultProxyName, config.SiteProxy{})
-		if err != nil {
-			errs = append(errs, err)
-		} else {
-			c.logger = logf
-			ps.def = c
-			ps.byName[defaultProxyName] = c
-		}
+	var err error
+	ps.def, err = newProxyClient("", config.SiteProxy{})
+	if err != nil {
+		errs = append(errs, err)
 	}
 
 	return ps, errors.Join(errs...)
 }
 
-// updateDefaultProxy 构建 Group 级默认代理集合（来自 Sites.Public.Proxy）。
-//
-// 站点未配置 Proxy 时，转发规则会回退到这个集合；公共配置里没有可用条目时
-// 会退化为内置默认（DefaultTransport 语义 + http1/http2），保证转发始终可用。
-// 返回被替换掉的旧集合，由调用方在站点重新发布后再回收，缩短旧 Transport
-// 仍被引用的窗口。
-func (T *Group) updateDefaultProxy(pub map[string]config.SiteProxy) *proxySet {
-	ps, err := newProxySet(config.Site{Proxy: pub}, nil, T.errorf)
+// updateConnectProxy 构建 Group 级默认代理集合（来自 Sites.Public.Proxy）。
+func (T *Group) updateConnectProxy(pub map[string]config.SiteProxy) *proxySet {
+	ps, err := newProxySet(pub, T.errorf)
 	if err != nil {
 		T.errorf("server: 公共 Proxy 配置存在错误：%v\n", err)
-	}
-	if ps == nil {
-		c, cerr := newProxyClient(defaultProxyName, config.SiteProxy{})
-		if cerr != nil {
-			T.errorf("server: 默认代理构建失败：%v\n", cerr)
-			return nil
-		}
-		c.logger = T.errorf
-		ps = &proxySet{def: c, byName: map[string]*proxyClient{defaultProxyName: c}}
 	}
 	return T.def.Swap(ps)
 }
@@ -164,14 +133,7 @@ func (T *Group) updateDefaultProxy(pub map[string]config.SiteProxy) *proxySet {
 //
 // 已写出的 5xx 响应不会返回错误（原因已记录日志）；返回错误表示
 // 写响应失败或升级通道无法建立，由调用方记录。
-func (c *proxyClient) forward(rw http.ResponseWriter, r *http.Request, target string, site *config.Site) error {
-	u, err := vweb.ProxyParseTarget(target, r.URL.RawQuery)
-	if err != nil {
-		c.log("转发目标无效 target=%q: %v", target, err)
-		c.writeError(rw, site, err, http.StatusBadGateway)
-		return nil
-	}
-
+func (c *proxyClient) forward(rw http.ResponseWriter, r *http.Request, u *url.URL, site *config.Site) error {
 	// 固定上游模式：Addr 非空时覆盖目标主机。
 	if addr := strings.TrimSpace(c.conf.Addr); addr != "" {
 		u.Host = addr
@@ -188,52 +150,52 @@ func (c *proxyClient) forward(rw http.ResponseWriter, r *http.Request, target st
 		r.Body = http.MaxBytesReader(rw, r.Body, c.conf.MaxBodySize)
 	}
 
-	out, err := vweb.NewProxyRequest(r, u, vweb.ProxyOptions{
+	out, err := proxy.NewRequest(r, u, proxy.Options{
 		HostMode:  c.conf.HostModeValue(),
 		Forwarded: c.conf.ForwardedValue(),
-		Proto:     requestScheme(r),
+		ReqHeader: c.conf.ReqHeader,
 	})
 	if err != nil {
-		c.writeError(rw, site, err, http.StatusBadGateway)
+		c.writeError(rw, site, err.Error(), http.StatusBadGateway)
 		return nil
 	}
 
 	resp, err := c.rt.RoundTrip(out)
 	if err != nil {
-		code := vweb.ProxyStatus(err, r.Context())
+		code := proxy.ProxyStatus(err, r.Context())
 		if code == 499 {
 			// 客户端已断开：不再写响应，只记日志。
-			c.log("客户端提前断开 target=%s: %v", u.String(), err)
+			// c.log("客户端提前断开 target=%s: %v", u.String(), err)
 			return nil
 		}
-		c.log("上游请求失败 target=%s: %v", u.String(), err)
-		c.writeError(rw, site, err, code)
+		//c.log("上游请求失败 target=%s: %v", u.String(), err)
+		c.writeError(rw, site, err.Error(), code)
 		return nil
 	}
 	defer resp.Body.Close()
 
-	if err := vweb.ProxyWriteResponse(rw, resp); err != nil {
-		c.log("写回响应失败 target=%s: %v", u.String(), err)
+	if err := proxy.WriteResponse(rw, resp); err != nil {
+		//c.log("写回响应失败 target=%s: %v", u.String(), err)
 		return err
 	}
 	return nil
 }
 
 // writeError 写出 5xx，按配置决定是否使用站点错误页。
-func (c *proxyClient) writeError(rw http.ResponseWriter, site *config.Site, err error, code int) {
+func (c *proxyClient) writeError(rw http.ResponseWriter, site *config.Site, err string, code int) {
 	msg := http.StatusText(code)
 	if code == 499 {
 		msg = "Client Closed Request"
 	}
-	if err != nil {
-		msg += ": " + err.Error()
+	if err != "" {
+		msg += ": " + err
 	}
 
 	var (
 		rootDir   string
 		errorPage map[string]string
 	)
-	if site != nil && c.conf.ErrorPageEnabled() {
+	if site != nil && c.conf.ErrorPageEnabled {
 		rootDir = site.Directory.Root
 		errorPage = site.ErrorPage
 	}
@@ -243,24 +205,26 @@ func (c *proxyClient) writeError(rw http.ResponseWriter, site *config.Site, err 
 }
 
 // forwardUpgrade 处理 101 升级（WebSocket 等）：接管客户端连接后与上游双向透传。
-func (c *proxyClient) forwardUpgrade(rw http.ResponseWriter, r *http.Request, u *url.URL, _ *config.Site) error {
+func (c *proxyClient) forwardUpgrade(rw http.ResponseWriter, r *http.Request, u *url.URL, site *config.Site) error {
 	hj, ok := rw.(http.Hijacker)
 	if !ok {
-		return errors.New("server: 当前 ResponseWriter 不支持 Hijack，无法转发升级请求")
+		c.writeError(rw, site, "Not supported Hijacker", http.StatusNotImplemented)
+		return nil
 	}
 	conn, bufrw, err := hj.Hijack()
 	if err != nil {
-		return fmt.Errorf("server: Hijack 失败: %w", err)
+		c.writeError(rw, site, "Not supported Hijacker", http.StatusNotImplemented)
+		return nil
 	}
 	defer conn.Close()
 
-	out, err := vweb.NewProxyRequest(r, u, vweb.ProxyOptions{
+	out, err := proxy.NewRequest(r, u, proxy.Options{
 		HostMode:  c.conf.HostModeValue(),
 		Forwarded: c.conf.ForwardedValue(),
-		Proto:     requestScheme(r),
+		ReqHeader: c.conf.ReqHeader,
 	})
 	if err != nil {
-		_ = writeRawStatus(bufrw, http.StatusBadGateway, "Bad Gateway")
+		writeRawStatus(bufrw, http.StatusBadGateway, "Bad Gateway")
 		return nil
 	}
 	// 升级请求必须保留这两个逐跳标头，否则上游不会回 101。
@@ -269,53 +233,116 @@ func (c *proxyClient) forwardUpgrade(rw http.ResponseWriter, r *http.Request, u 
 
 	resp, err := c.rt.RoundTrip(out)
 	if err != nil {
-		code := vweb.ProxyStatus(err, r.Context())
+		code := proxy.ProxyStatus(err, r.Context())
 		if code == 499 {
 			return nil
 		}
-		c.log("升级请求失败 target=%s: %v", u.String(), err)
-		_ = writeRawStatus(bufrw, code, http.StatusText(code))
+		//c.log("升级请求失败 target=%s: %v", u.String(), err)
+		writeRawStatus(bufrw, code, "")
 		return nil
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		// 上游拒绝升级：只回状态码，避免在已接管的连接上重建 ResponseWriter。
-		_ = writeRawStatus(bufrw, resp.StatusCode, "")
+		writeRawStatus(bufrw, resp.StatusCode, "")
 		return nil
 	}
 
 	up, ok := resp.Body.(io.ReadWriteCloser)
 	if !ok {
-		_ = writeRawStatus(bufrw, http.StatusBadGateway, "upstream body is not writable")
+		writeRawStatus(bufrw, http.StatusBadGateway, "upstream body is not writable")
 		return nil
 	}
 
 	if err := writeSwitchingProtocols(bufrw, resp); err != nil {
-		_ = up.Close()
+		up.Close()
 		return err
 	}
 	if err := bufrw.Flush(); err != nil {
-		_ = up.Close()
+		up.Close()
 		return err
 	}
 
-	// 双向透传：任一方向结束就关闭两端，让另一个方向尽快退出。
-	done := make(chan struct{}, 2)
-	go func() {
-		_, _ = io.Copy(up, conn)
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(conn, up)
-		done <- struct{}{}
-	}()
-
-	<-done
-	_ = up.Close()
-	_ = conn.Close()
-	<-done
+	idle := c.conf.DataTimeoutValue()
+	linger := c.conf.HalfCloseTimeoutValue()
+	if err := pipeUpgrade(bufrw, conn, up, idle, linger); err != nil {
+		c.log("升级连接半关闭未传播（静默 %v 后强制收尾）: %v", linger, err)
+	}
 	return nil
+}
+
+// tunnel 把客户端连接与 hostport 上游打通，之后双向透传裸字节。
+//
+// 两个入口共用：
+//   - 客户端发来 CONNECT（r.Method == http.MethodConnect），hostport 来自 authority；
+//   - 转发规则把路径重写成 tcp://host:port（r.Method 任意）。
+//
+// 约定与 forward/forwardUpgrade 一致：返回 nil 表示"该请求已处理完"
+// （包括已经写出 4xx/5xx 的情况）；返回 error 只表示接管连接后的写失败。
+func (c *proxyClient) tunnel(rw http.ResponseWriter, r *http.Request, hostport string, site *config.Site) error {
+	if c == nil || c.tun == nil {
+		c.writeError(rw, site, "The tunnel not in use", http.StatusBadGateway)
+		return errors.New("代理客户端未启用隧道")
+	}
+	if hostport == "" {
+		c.writeError(rw, site, "The tunnel address is empty", http.StatusBadRequest)
+		return errors.New("隧道目标地址为空")
+	}
+
+	// 能力检查（此时还没接管连接，可以用正常 ResponseWriter 回错误）。
+	hj, ok := rw.(http.Hijacker)
+	if !ok {
+		// h2/h3 客户端既没有 Hijack，也没有 RFC 8441 extended CONNECT。
+		c.writeError(rw, site, "Not supported Hijacker", http.StatusNotImplemented)
+		return nil
+	}
+
+	// 先拨上游再接管客户端：拨号失败还能用正常 ResponseWriter 回 502/504；
+	// 若先 Hijack，失败后只能手写裸状态行，错误页与日志都会退化。
+	ctx := r.Context()
+	if to := c.conf.DialTimeoutValue(); to > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, to)
+		defer cancel()
+	}
+	up, err := c.tun.DialContext(ctx, hostport)
+	if err != nil {
+		code := proxy.ProxyStatus(err, r.Context())
+		if code == 499 { // 客户端已断开，写不出也不该写
+			return nil
+		}
+		c.writeError(rw, site, "Bad Gateway", code)
+		return err
+	}
+	defer up.Close() // 兜底，正常路径由 pipeTunnel 关闭
+
+	conn, bufrw, err := hj.Hijack()
+	if err != nil {
+		c.writeError(rw, site, "Not supported Hijacker", http.StatusNotImplemented)
+		return nil
+	}
+	defer conn.Close()
+
+	// CONNECT 与 tcp:// 重写用同一语义：回了 200 之后全是裸字节。
+	if err := writeEstablished(bufrw); err != nil {
+		return err
+	}
+
+	// 不要将bufrw.Reader 改成 conn，否则数据不完整
+	idle := c.conf.DataTimeoutValue()
+	linger := c.conf.HalfCloseTimeoutValue()
+	if err := pipeTunnel(bufrw.Reader, conn, up, idle, linger); err != nil {
+		c.log("隧道 %s 半关闭未传播（静默 %v 后强制收尾）: %v", hostport, linger, err)
+	}
+	return nil
+}
+
+// writeEstablished 向已接管的连接写 200，之后全部是隧道字节。
+func writeEstablished(bufrw *bufio.ReadWriter) error {
+	if _, err := io.WriteString(bufrw, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return err
+	}
+	return bufrw.Flush()
 }
 
 // writeRawStatus 直接向已接管的连接写一个无 body 的状态行。
@@ -369,12 +396,4 @@ func isUpgradeRequest(r *http.Request) bool {
 		}
 	}
 	return false
-}
-
-// requestScheme 返回入站请求的协议。
-func requestScheme(r *http.Request) string {
-	if r != nil && r.TLS != nil {
-		return "https"
-	}
-	return "http"
 }

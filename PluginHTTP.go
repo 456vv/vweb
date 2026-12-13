@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+
+	"github.com/456vv/vweb/v3/proxy"
 )
 
 // PluginHTTP http插件接口
@@ -72,7 +74,7 @@ func (T *pluginHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 剥离逐跳标头、补 Trailer 声明并流式写回（与 serveHTTP 的转发共用实现）。
-	if err := ProxyWriteResponse(w, resp); err != nil {
+	if err := proxy.WriteResponse(w, resp); err != nil {
 		// 写失败通常是客户端已断开或上游截断，保持沉默避免刷屏。
 		_ = err
 	}
@@ -87,7 +89,7 @@ func (T *pluginHTTP) RoundTrip(r *http.Request) (resp *http.Response, err error)
 	outreq := r.Clone(r.Context())
 	// 服务端请求的 RequestURI 对客户端请求无意义；清掉以免日后换成 http.Client 时踩坑。
 	outreq.RequestURI = ""
-	RemoveHopHeaders(outreq.Header)
+	proxy.RemoveHopHeaders(outreq.Header)
 	// 由于req中的URL不完整，需要补充
 	T.fillCompleteURL(outreq)
 	return T.tr.RoundTrip(outreq)

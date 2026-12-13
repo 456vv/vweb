@@ -1826,7 +1826,7 @@ func TestConfigHTTPClient_Basic(t *testing.T) {
 	if c.Addr != "127.0.0.1:8080" || c.Host != "example.com" || c.Scheme != "http" {
 		t.Fatalf("基础字段未设置: %+v", c)
 	}
-	if c.Dialer == nil || c.Dialer.Timeout == 0 || c.Dialer.KeepAlive == 0 {
+	if c.Dialer == nil || c.Dialer.Timeout == 0 {
 		t.Fatalf("Dialer 未设置: %+v", c.Dialer)
 	}
 	if c.Tr == nil {
@@ -1890,5 +1890,76 @@ func TestConfigRPCClient_BadLocalAddr(t *testing.T) {
 	conf := &SitePlugin{LocalAddr: "\x00invalid"}
 	if err := configRPCClient(c, conf); err == nil {
 		t.Fatal("非法 LocalAddr 应报错")
+	}
+}
+
+// TestSiteDirectory_FollowSymlinks 验证 FollowSymlinks 配置解析：
+// 默认（未配置）= false（拒绝符号链接，零值安全），可显式设为 true。
+func TestSiteDirectory_FollowSymlinks(t *testing.T) {
+	parse := func(name string, p func(*Config, io.Reader) error, data string) *Site {
+		var c Config
+		if err := p(&c, strings.NewReader(data)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return &c.Sites.Site[0]
+	}
+
+	// YAML：未配置 → 默认 false（拒绝符号链接）
+	s := parse("yaml-default", (*Config).ParseReaderYAML, `
+Sites:
+  Site:
+    - Identity: s1
+      Directory:
+        Root: /var/www
+`)
+	if s.Directory.FollowSymlinks {
+		t.Fatalf("YAML 默认 FollowSymlinks 应为 false, got %+v", s.Directory)
+	}
+
+	// YAML：显式 true
+	s = parse("yaml-true", (*Config).ParseReaderYAML, `
+Sites:
+  Site:
+    - Identity: s1
+      Directory:
+        Root: /var/www
+        FollowSymlinks: true
+`)
+	if !s.Directory.FollowSymlinks {
+		t.Fatalf("YAML FollowSymlinks=true 未解析: %+v", s.Directory)
+	}
+
+	// YAML：显式 false
+	s = parse("yaml-false", (*Config).ParseReaderYAML, `
+Sites:
+  Site:
+    - Identity: s1
+      Directory:
+        Root: /var/www
+        FollowSymlinks: false
+`)
+	if s.Directory.FollowSymlinks {
+		t.Fatalf("YAML FollowSymlinks=false 未解析: %+v", s.Directory)
+	}
+
+	// TOML：默认 false + 显式 true
+	s = parse("toml-default", (*Config).ParseReaderTOML, `
+[[Sites.Site]]
+Identity = "s1"
+[Sites.Site.Directory]
+Root = "/var/www"
+`)
+	if s.Directory.FollowSymlinks {
+		t.Fatalf("TOML 默认 FollowSymlinks 应为 false: %+v", s.Directory)
+	}
+	s = parse("toml-true", (*Config).ParseReaderTOML, `
+[[Sites.Site]]
+Identity = "s1"
+[Sites.Site.Directory]
+Root = "/var/www"
+FollowSymlinks = true
+`)
+	if !s.Directory.FollowSymlinks {
+		t.Fatalf("TOML FollowSymlinks=true 未解析: %+v", s.Directory)
 	}
 }

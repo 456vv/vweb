@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/456vv/vweb/v3"
+	"github.com/456vv/vweb/v3/proxy"
 	"github.com/quic-go/quic-go/http3"
 )
 
@@ -188,13 +188,13 @@ func TestSiteProxy_ConfigProxyTransport_Fields(t *testing.T) {
 }
 
 func TestSiteProxy_HostModeAndFlags(t *testing.T) {
-	if got := (&SiteProxy{}).HostModeValue(); got != vweb.HostModeTarget {
+	if got := (&SiteProxy{}).HostModeValue(); got != proxy.HostModeTarget {
 		t.Errorf("默认 HostMode 应为 target，得到 %v", got)
 	}
-	if got := (&SiteProxy{HostMode: "preserve"}).HostModeValue(); got != vweb.HostModePreserve {
+	if got := (&SiteProxy{HostMode: "preserve"}).HostModeValue(); got != proxy.HostModePreserve {
 		t.Errorf("preserve 解析失败，得到 %v", got)
 	}
-	if got := (&SiteProxy{HostMode: "target"}).HostModeValue(); got != vweb.HostModeTarget {
+	if got := (&SiteProxy{HostMode: "target"}).HostModeValue(); got != proxy.HostModeTarget {
 		t.Errorf("target 解析失败，得到 %v", got)
 	}
 
@@ -203,17 +203,11 @@ func TestSiteProxy_HostModeAndFlags(t *testing.T) {
 		t.Error("未知 HostMode 应报错")
 	}
 
-	if !(&SiteProxy{}).ForwardedValue() {
-		t.Error("Forwarded 默认应为开")
+	if (&SiteProxy{}).ForwardedValue() {
+		t.Error("Forwarded 默认应为关")
 	}
-	if (&SiteProxy{DisableForwarded: true}).ForwardedValue() {
-		t.Error("DisableForwarded 未生效")
-	}
-	if !(&SiteProxy{}).ErrorPageEnabled() {
-		t.Error("ErrorPage 默认应为开")
-	}
-	if (&SiteProxy{DisableErrorPage: true}).ErrorPageEnabled() {
-		t.Error("DisableErrorPage 未生效")
+	if !(&SiteProxy{XForwardedEnable: true}).ForwardedValue() {
+		t.Error("XForwardedEnable 未生效")
 	}
 }
 
@@ -222,7 +216,7 @@ func TestSitePublic_ConfigSiteProxy(t *testing.T) {
 		"default": {
 			Protocols:             []string{"http1"},
 			ResponseHeaderTimeout: 1000,
-			DisableForwarded:      true,
+			XForwardedEnable:      true,
 		},
 	}}
 
@@ -237,7 +231,7 @@ func TestSitePublic_ConfigSiteProxy(t *testing.T) {
 		if origin.ResponseHeaderTimeout != 2000 {
 			t.Errorf("站点字段应覆盖公共: %d", origin.ResponseHeaderTimeout)
 		}
-		if origin.ForwardedValue() {
+		if !origin.ForwardedValue() {
 			t.Error("公共 DisableForwarded 未继承")
 		}
 	})

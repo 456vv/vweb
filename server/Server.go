@@ -41,6 +41,129 @@ var ServerContextKey = &contextKey{"Server"}
 
 const sessionFreeWaitTimeout = 3 * time.Second
 
+// defaultInFlightDrainTimeout 是 Group.Close 等待在途请求结束的默认上限。
+// 取值只需覆盖“请求收尾 + 会话落盘”的量级；超时后仍会释放站点资源，但会打印告警。
+const defaultInFlightDrainTimeout = 5 * time.Second
+
+// drainGate 在途请求门禁，解决“关闭/回收站点时把还在跑的请求的资源拆掉”。
+//
+// 用法：
+//
+//	g := T.enter(sealed)             // 登记在途请求；nil 表示已关闸，直接 503
+//	if g == nil { ... }
+//	defer T.leave(g)                 // 注销（必须配对）
+//	...
+//	T.seal(sealed)                   // 回收方：关闸（此后 enter 恒为 nil）
+//	T.wait(timeout)                  // 回收方：等待在途请求归零
+//
+// 实现要点：
+//   - enter 持 gate 读锁，seal 持写锁，保证 seal 返回后不会再有新的登记；
+//   - 归零信号用“代际通道”而不是 sync.WaitGroup：WaitGroup 在超时放弃等待后
+//     仍留有待唤醒者，随后复用（Close 后重新 Start）会出现 Add 与 Wait 并发；
+//   - 每次 enter 返回所属代际的令牌，leave 只注销自己的那一代。这样即便
+//     “排空超时 + 重新 Start”后仍有残留 handler 收尾，也不会扣减新代的计数。
+type drainGate struct {
+	gate sync.RWMutex
+	mu   sync.Mutex
+	cur  *drainGen // 当前代；nil 表示还没有在途请求
+}
+
+// drainGen 一代在途请求的计数与归零信号。
+type drainGen struct {
+	active  int
+	drained chan struct{}
+}
+
+// enter 登记一个在途请求，返回所属代际令牌。返回 nil 表示已关闸，
+// 调用方不应再访问受保护的资源（应直接返回 503）。
+func (T *drainGate) enter(sealed *atomic.Bool) *drainGen {
+	T.gate.RLock()
+	defer T.gate.RUnlock()
+
+	if sealed.Load() {
+		return nil
+	}
+
+	T.mu.Lock()
+	defer T.mu.Unlock()
+	if T.cur == nil {
+		T.cur = &drainGen{drained: make(chan struct{})}
+	}
+	T.cur.active++
+	return T.cur
+}
+
+// leave 注销一个在途请求，必须与成功的 enter 配对。
+func (T *drainGate) leave(g *drainGen) {
+	if g == nil {
+		return
+	}
+
+	T.mu.Lock()
+	defer T.mu.Unlock()
+
+	g.active--
+	if g.active > 0 || g.drained == nil {
+		return
+	}
+	close(g.drained)
+	g.drained = nil
+	if T.cur == g {
+		T.cur = nil // 本代清空：下一次 enter 从新代开始
+	}
+}
+
+// reset 丢弃当前代，让后续 enter 从新代开始。
+// 用于 Close 之后重新 Start：残留 handler 仍可凭自己的令牌正常注销。
+func (T *drainGate) reset() {
+	T.mu.Lock()
+	T.cur = nil
+	T.mu.Unlock()
+}
+
+// seal 关闸并置位 sealed：返回后 enter 恒为 nil，且已进入的 enter 全部登记完毕。
+func (T *drainGate) seal(sealed *atomic.Bool) {
+	sealed.Store(true)
+	T.gate.Lock()
+	T.gate.Unlock()
+}
+
+// wait 等待在途请求归零，最多 d。d<=0 表示不等待。
+// 返回 true 表示在超时前已归零。
+func (T *drainGate) wait(d time.Duration) bool {
+	T.mu.Lock()
+	cur := T.cur
+	if cur == nil || cur.active <= 0 {
+		T.mu.Unlock()
+		return true
+	}
+	drained := cur.drained
+	T.mu.Unlock()
+
+	if d <= 0 {
+		return false
+	}
+
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-drained:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// len 返回当前代的在途请求数（仅供日志/诊断）。
+func (T *drainGate) len() int {
+	T.mu.Lock()
+	defer T.mu.Unlock()
+	if T.cur == nil {
+		return 0
+	}
+	return T.cur.active
+}
+
 // Server 封装 http.Server，支持自定义 TCP 选项、TLS 与并发安全状态。
 type Server struct {
 	*http.Server // http服务器
@@ -610,15 +733,20 @@ type Group struct {
 	ErrorLog *log.Logger                                      // 错误日志文件
 	Module   func(name string) (vweb.DynamicTemplater, error) // 支持更动态文件类型
 
+	// CloseTimeout 关闭服务组时等待在途请求结束的最长时间。
+	//   - 0  ：使用 defaultInFlightDrainTimeout（5s）
+	//   - <0 ：不等待（立刻释放站点资源，在途请求可能读到已释放的会话）
+	CloseTimeout time.Duration
+
 	route *vweb.Route // 地址路由
 
 	CertManager *autocert.Manager // 自动申请证书 Let's Encrypt
 
 	// srvMan 存储值类型是 *Server, 读取时需要转换类型
-	srvMan   vmap.Map       // map[ip:port]*Server	服务器集
-	sitePool *vweb.SitePool // 站点的池
-	siteMan  *vweb.SiteMan  // 站点管理
-	exit     chan bool      // 退出
+	srvMan   vmap.Map                     // map[ip:port]*Server	服务器集
+	sitePool *vweb.SitePool               // 站点的池
+	siteMan  atomic.Pointer[vweb.SiteMan] // 站点管理（请求路径无锁读取，关闭时写 nil）
+	exit     chan bool                    // 退出
 
 	run atomic.Bool // 服务器启动了
 
@@ -628,9 +756,16 @@ type Group struct {
 	configMu          sync.Mutex
 	closing           atomic.Bool
 
+	// reqGate 在途请求门禁：Close 关闸并排空后，才释放站点/会话资源。
+	reqGate drainGate
+
 	// def 是 Group 级默认代理集合（来自 Sites.Public.Proxy），
 	// 站点没有配置 Proxy 时作为回退。
 	def atomic.Pointer[proxySet]
+
+	// connect 是 Group 级 CONNECT 网关配置（来自 Sites.Public.Connect）。
+	// CONNECT 的 Host 是隧道目标，无法按站点选路，只能组级统一控制。
+	connect atomic.Pointer[config.SiteConnect]
 }
 
 func NewGroup() *Group {
@@ -638,11 +773,11 @@ func NewGroup() *Group {
 		exit:     make(chan bool),
 		ErrorLog: log.New(os.Stdout, "", log.LstdFlags|log.Lshortfile),
 		route:    new(vweb.Route),
-		siteMan:  new(vweb.SiteMan),
 		sitePool: vweb.NewSitePool(),
 	}
-	g.route.SetSiteMan(g.siteMan)
-	g.route.HandlerError = http.HandlerFunc(g.serveHTTP)
+	g.siteMan.Store(new(vweb.SiteMan))
+	g.route.SetSiteMan(g.siteMan.Load())
+	g.route.HandlerDefault = http.HandlerFunc(g.serveHTTP)
 	return g
 }
 
@@ -699,8 +834,44 @@ func (T *Group) GetServer(laddr string) (*Server, bool) {
 }
 
 // SiteMan 站点管理器, 用于获取和设置站点信息。
+// 关闭后返回 nil（请求路径请直接判空）。
 func (T *Group) SiteMan() *vweb.SiteMan {
-	return T.siteMan
+	return T.siteMan.Load()
+}
+
+// serveConnect 处理客户端 CONNECT：把本服务当隧道网关。
+//
+// 目标只来自请求行的 authority（r.Host），并用 Sites.Public.Connect 的
+// Allow/Deny 白名单校验；空白名单等于全部拒绝，避免成为开放代理。
+func (T *Group) serveConnect(rw http.ResponseWriter, r *http.Request, cc *config.SiteConnect) {
+	hostport, ok := proxyTunnelAuthority(r.Host)
+	if !ok {
+		T.errorf("server: CONNECT 目标无效 %q\n", r.Host)
+		http.Error(rw, "invalid CONNECT target", http.StatusBadRequest)
+		return
+	}
+	if !cc.AllowTarget(hostport) {
+		http.Error(rw, "CONNECT target not allowed", http.StatusForbidden)
+		return
+	}
+
+	// 严格按 Connect.Proxy 指定名查找，不回落到隐式默认出口：未知名回落到默认
+	// （默认客户端是直连拨号器）等于策略旁路。名字合法性已在配置加载期校验过，
+	// 这里只做兜底防御（热重载竞态下旧集合可能短暂缺条目）。
+	set := T.def.Load()
+	if set == nil {
+		http.Error(rw, "no tunnel client", http.StatusBadGateway)
+		return
+	}
+	pc := set.resolve(cc.Proxy)
+	if pc == nil {
+		http.Error(rw, "no tunnel client", http.StatusBadGateway)
+		return
+	}
+
+	if err := pc.tunnel(rw, r, hostport, nil); err != nil {
+		T.errorf("server: CONNECT 隧道 %s 失败：%v\n", hostport, err)
+	}
 }
 
 // serveHTTP 处理HTTP
@@ -708,20 +879,40 @@ func (T *Group) SiteMan() *vweb.SiteMan {
 //	rw http.ResponseWriter	响应
 //	r *http.Request			请求
 func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
-	if T.closing.Load() {
+	// 在途请求登记（含 CONNECT 隧道、WebSocket 等 hijack 后的长连接处理器）。
+	// 登记失败表示服务组正在关闭：此时直接 503，不参与 Close 的排空等待。
+	gen := T.reqGate.enter(&T.closing)
+	if gen == nil {
 		http.Error(rw, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	defer T.reqGate.leave(gen)
+
+	// CONNECT 的 Host 是隧道目标（authority），不是本站 vhost，
+	// 按 Host 选站必然失败，所以必须在站点查找之前分流。
+	if r.Method == http.MethodConnect {
+		if r.URL.Path == "" {
+			connect := T.connect.Load()
+			if connect != nil && connect.Status {
+				T.serveConnect(rw, r, connect)
+				return
+			}
+			http.Error(rw, "CONNECT not supported", http.StatusNotImplemented)
+			return
+		}
+	}
+
 	//** 检查Host是否存在
 	// 优先用 Route 已写入的 Site，避免重复查 Host；未知 Host 仍由 Route Hijack，不会进到这里。
 	site, _ := r.Context().Value(vweb.SiteContextKey).(*vweb.Site)
 	if site == nil {
-		if T.siteMan == nil {
+		siteMan := T.siteMan.Load()
+		if siteMan == nil {
 			http.Error(rw, "Service Unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		var ok bool
-		site, ok = T.siteMan.Get(r.Host)
+		site, ok = siteMan.Get(r.Host)
 		if !ok {
 			if hj, ok := rw.(http.Hijacker); ok {
 				if conn, _, err := hj.Hijack(); err == nil {
@@ -754,8 +945,8 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 	var (
 		err        error
 		rootDir    = conf.Directory.RootDir
-		rootPath   string
-		pagePath   string
+		rootPath   = rootDir(r.URL.Path)
+		pagePath   = r.URL.Path
 		findStatic bool
 	)
 
@@ -773,8 +964,8 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 			// 0/负数动态解析缓存表示不过期；而 Add(0).After(now) 恒为 false。
 			if cSecond <= 0 || fInfo.ModTime().Add(cSecond).After(t) {
 				// 替换根目录
-				pagePath = pPath
 				rootPath = cDir
+				pagePath = pPath
 				findStatic = true
 			}
 		}
@@ -805,16 +996,28 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 					}
 
 					urlPath = rpath
-					if vweb.ProxyIsTarget(urlPath) {
+					// tcp:// 是裸隧道目标，不能交给 forward（HTTP RoundTrip）。
+					if hostport, ok := proxyTunnelTarget(urlPath); ok {
+						if fc.proxy == nil {
+							httpError(rw, conf.Directory.Root, conf.ErrorPage, "server: 隧道规则未绑定可用的代理客户端", http.StatusBadGateway)
+							return
+						}
+						if ferr := fc.proxy.tunnel(rw, r, hostport, conf); ferr != nil {
+							T.errorf("server: 隧道 %s 失败：%v\n", urlPath, ferr)
+						}
+						return
+					}
+					if u, ok := proxyRouteTarget(urlPath, r.URL.RawQuery); ok {
 						if fc.proxy == nil {
 							httpError(rw, conf.Directory.Root, conf.ErrorPage, "server: 转发规则未绑定可用的代理客户端", http.StatusBadGateway)
 							return
 						}
-						if ferr := fc.proxy.forward(rw, r, urlPath, conf); ferr != nil {
+						if ferr := fc.proxy.forward(rw, r, u, conf); ferr != nil {
 							T.errorf("server: 转发 %s 失败：%v\n", urlPath, ferr)
 						}
 						return
 					}
+
 					if fc.end {
 						break
 					}
@@ -945,9 +1148,10 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 		}
 
 		shs := &vweb.ServerHandlerStatic{
-			RootPath:    rootPath,
-			PagePath:    pagePath,
-			PageExpired: ht.PageExpired,
+			RootPath:       rootPath,
+			PagePath:       pagePath,
+			PageExpired:    ht.PageExpired,
+			FollowSymlinks: conf.Directory.FollowSymlinks,
 		}
 		shs.ServeHTTP(rw, r)
 	}
@@ -1106,10 +1310,17 @@ func (T *Group) compileForwards(cSite *config.Site, ps *proxySet) map[string][]c
 				continue
 			}
 
-			// RePath 显式写了非 http(s) 协议时不绑定代理，运行期也不会转发。
 			var pc *proxyClient
-			if !isExplicitNonHTTPTarget(fc.RePath) {
+			if ps != nil {
 				pc = ps.resolve(fc.Proxy)
+			}
+			if isHTTPTarget(fc.RePath) && pc == nil {
+				T.errorf("server: host(%s) 转发规则 RePath=%q 是 http(s) 协议，指定名称的代理客户端不存在，该规则将无法转发\n", host, fc.RePath)
+			}
+
+			// tcp:// 规则需要客户端启用 Tunnel，否则运行期无法拨号。
+			if isTunnelScheme(fc.RePath) && (pc == nil || pc.tun == nil) {
+				T.errorf("server: host(%s) 转发规则 RePath=%q 是 tcp:// 隧道，指定名称的代理客户端不存在，该规则将无法转发\n", host, fc.RePath)
 			}
 
 			rules = append(rules, compiledForward{
@@ -1126,11 +1337,8 @@ func (T *Group) compileForwards(cSite *config.Site, ps *proxySet) map[string][]c
 	return out
 }
 
-// isExplicitNonHTTPTarget 判断重写模板是否显式使用了非 http(s) 协议。
-//
-// 只做静态判断：模板里没有协议前缀（相对路径、或依赖捕获组拼出协议）时
-// 一律视为可转发，由运行期 IsProxyTarget 决定。
-func isExplicitNonHTTPTarget(rePath string) bool {
+// isHTTPTarget 判断重写模板是否【静态可证】使用了 http(s) 协议。
+func isHTTPTarget(rePath string) bool {
 	s := strings.TrimSpace(rePath)
 	i := strings.Index(s, "://")
 	if i <= 0 {
@@ -1138,9 +1346,17 @@ func isExplicitNonHTTPTarget(rePath string) bool {
 	}
 	switch strings.ToLower(s[:i]) {
 	case "http", "https":
-		return false
+		// tcp:// 是隧道目标，不是"永远不会转发"的误配。
+		return true
 	}
-	return true
+	return false
+}
+
+// isTunnelScheme 判断重写模板是否以 tcp:// 开头（模板可能含 $n 捕获组）。
+func isTunnelScheme(rePath string) bool {
+	const prefix = "tcp://"
+	s := strings.TrimSpace(rePath)
+	return len(s) > len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 // 更新站点池或增加
@@ -1180,7 +1396,7 @@ func (T *Group) updateSitePoolAdd(cSite config.Site) {
 	oldConf, _, _ := se.snapshot()
 
 	// 先构建代理集合：compileForwards 需要把规则绑定到具体客户端。
-	ps, perr := newProxySet(cSite, T.def.Load(), T.errorf)
+	ps, perr := newProxySet(cSite.Proxy, T.errorf)
 	if perr != nil {
 		T.errorf("server: %s 站点 Proxy 配置存在错误：%v\n", cSite.Identity, perr)
 	}
@@ -1196,8 +1412,10 @@ func (T *Group) updateSitePoolAdd(cSite config.Site) {
 	}
 
 	// 防止配置发布前有请求过来，导致旧站点在这个窗口内返回 500
-	for _, host := range cSite.Host {
-		T.siteMan.Add(host, site)
+	if siteMan := T.siteMan.Load(); siteMan != nil {
+		for _, host := range cSite.Host {
+			siteMan.Add(host, site)
+		}
 	}
 }
 
@@ -1205,6 +1423,16 @@ func (T *Group) updateSitePoolAdd(cSite config.Site) {
 //
 // siteEffectiveHosts []string		现有有效的host
 func (T *Group) updateSitePoolDel(siteEffectiveIdent, siteEffectiveHosts []string, wg *sync.WaitGroup) {
+	T.updateSitePoolDelIn(T.sitePool, siteEffectiveIdent, siteEffectiveHosts, wg)
+}
+
+// updateSitePoolDelIn 与 updateSitePoolDel 相同，但使用调用方已捕获的站点池。
+// 关闭流程（Group.Close）在锁外执行，必须复用持锁时捕获的 sitePool，
+// 不能再次读取已可能被置 nil 的 T.sitePool。
+func (T *Group) updateSitePoolDelIn(sitePool *vweb.SitePool, siteEffectiveIdent, siteEffectiveHosts []string, wg *sync.WaitGroup) {
+	if sitePool == nil {
+		return
+	}
 	// 有效 host/identity 转 set，删除扫描从 O(n*m) 降为 O(n)。
 	hostSet := make(map[string]struct{}, len(siteEffectiveHosts))
 	for _, h := range siteEffectiveHosts {
@@ -1216,18 +1444,20 @@ func (T *Group) updateSitePoolDel(siteEffectiveIdent, siteEffectiveHosts []strin
 	}
 
 	// 从网站管理中删除无用的网站
-	T.siteMan.Range(func(host string, site *vweb.Site) bool {
-		if _, ok := hostSet[host]; !ok {
-			T.siteMan.Add(host, nil)
-		}
-		return true
-	})
+	if siteMan := T.siteMan.Load(); siteMan != nil {
+		siteMan.Range(func(host string, site *vweb.Site) bool {
+			if _, ok := hostSet[host]; !ok {
+				siteMan.Add(host, nil)
+			}
+			return true
+		})
+	}
 
 	// 让站点池中删除无用的网站
-	T.sitePool.RangeSite(func(name string, site *vweb.Site) bool {
+	sitePool.RangeSite(func(name string, site *vweb.Site) bool {
 		if _, ok := identSet[name]; !ok {
 			// 从池中删除
-			T.sitePool.DelSite(name)
+			sitePool.DelSite(name)
 
 			if site == nil {
 				return true
@@ -1652,13 +1882,30 @@ func (T *Group) UpdateConfig(conf *config.Config) error {
 
 // updateConfigLocked 的调用方必须持有 configMu。
 func (T *Group) updateConfigLocked(conf *config.Config) error {
+	// CONNECT 规则先校验再上线：非法规则（如 Deny 里的 CIDR typo、Allow 里未定义的
+	// 写法）会静默失效造成 fail-open / 意外全拒，必须在加载期拒绝本次更新并保留旧配置。
+	if err := conf.Sites.Public.Connect.Validate(); err != nil {
+		return fmt.Errorf("server: Sites.Public.Connect 配置非法: %w", err)
+	}
+	// CONNECT 网关不允许隐式默认出口：Connect.Proxy 引用名必须在 Sites.Public.Proxy 中
+	// 显式配置。隐式默认客户端是直连拨号器，且 byName["default"]
+	// 恒被自动注入，运行期永远查得到、永不报错——放行到运行期等于流量静默绕过白名单
+	// 出口代理，所以必须在加载期拒绝本次更新并保留旧配置。
+	if conf.Sites.Public.Connect.Status {
+		name := strings.TrimSpace(conf.Sites.Public.Connect.Proxy)
+		if !proxyNameConfigured(conf.Sites.Public.Proxy, name) {
+			return fmt.Errorf("server: Sites.Public.Connect.Proxy %q 未在 Sites.Public.Proxy 中显式配置（CONNECT 网关不使用隐式默认出口），已拒绝更新", name)
+		}
+	}
 	T.config = conf
 	if !T.run.Load() {
 		return nil
 	}
 	var firstErr error
 	// 默认代理集合先就绪，站点构建代理时作为回退。
-	oldDefaultProxy := T.updateDefaultProxy(conf.Sites.Public.Proxy)
+	oldDefaultProxy := T.updateConnectProxy(conf.Sites.Public.Proxy)
+	// CONNECT 网关配置（组级）：CONNECT 无法按站点选路，只能在公共层控制。
+	T.connect.Store(&conf.Sites.Public.Connect)
 	if err := T.updateConfigSites(conf.Sites); err != nil {
 		firstErr = err
 		T.errorf("server: 更新站点配置失败：%v", err)
@@ -1681,6 +1928,7 @@ func (T *Group) Start() error {
 	}
 
 	T.closing.Store(false)
+	T.reqGate.reset() // 新一代门禁：上一轮残留 handler 凭自己的令牌注销，不影响本轮
 	T.initGroupResources()
 	exit := T.exit
 
@@ -1728,14 +1976,16 @@ func (T *Group) initGroupResources() {
 	if T.sitePool == nil {
 		T.sitePool = vweb.NewSitePool()
 	}
-	if T.siteMan == nil {
-		T.siteMan = new(vweb.SiteMan)
+	siteMan := T.siteMan.Load()
+	if siteMan == nil {
+		siteMan = new(vweb.SiteMan)
+		T.siteMan.Store(siteMan)
 	}
 	if T.route == nil {
 		T.route = new(vweb.Route)
 	}
-	T.route.SetSiteMan(T.siteMan)
-	T.route.HandlerError = http.HandlerFunc(T.serveHTTP)
+	T.route.SetSiteMan(siteMan)
+	T.route.HandlerDefault = http.HandlerFunc(T.serveHTTP)
 }
 
 // waitTimeout 等待 wg 完成，最多等待 d。返回 true 表示在超时前完成。
@@ -1755,7 +2005,29 @@ func waitTimeout(wg *sync.WaitGroup, d time.Duration) bool {
 	}
 }
 
+// inFlightDrainTimeout 返回关闭时等待在途请求排空的上限。
+// CloseTimeout == 0 使用默认值，< 0 表示不等待（返回 0）。
+func (T *Group) inFlightDrainTimeout() time.Duration {
+	switch {
+	case T.CloseTimeout < 0:
+		return 0
+	case T.CloseTimeout == 0:
+		return defaultInFlightDrainTimeout
+	default:
+		return T.CloseTimeout
+	}
+}
+
 // Close 关闭服务集群。
+//
+// 顺序（关键：先关闸、再停监听、再排空，最后才拆站点资源）：
+//  1. 置 closing 并关闸（请求门禁），此后进入的请求一律 503；
+//  2. 停止监听：ShutdownConn=true 走 http.Server.Shutdown（优雅），否则立即 Close；
+//  3. 等待在途请求结束（含 hijack 的 CONNECT 隧道 / WebSocket），上限 CloseTimeout；
+//     只有排空之后才 Free/Reset 会话、关动态模板与代理，避免在途请求读到被拆掉的资源；
+//  4. 回收站点池、默认代理集合等资源。
+//
+// 排空超时不会阻断关闭：会打印告警并继续释放（此时在途请求可能读到已释放的会话）。
 func (T *Group) Close() error {
 	T.configMu.Lock()
 	T.closing.Store(true)
@@ -1771,6 +2043,9 @@ func (T *Group) Close() error {
 	T.srvMan.Reset()
 	sitePool := T.sitePool
 	T.configMu.Unlock()
+
+	// 关闸：保证此后不再有新的在途请求登记（已进入的请求登记动作也在此完成）。
+	T.reqGate.seal(&T.closing)
 
 	// 服务器关闭：锁外执行，避免持锁阻塞
 	for _, srv := range srvs {
@@ -1788,10 +2063,19 @@ func (T *Group) Close() error {
 		srv.Close()
 	}
 
+	// 排空在途请求：http.Server.Close 不会等待 handler，Shutdown 也不会等待
+	// hijack 后的长连接，所以这里必须自己等，之后才允许拆会话/站点资源。
+	if drainTimeout := T.inFlightDrainTimeout(); drainTimeout > 0 {
+		if !T.reqGate.wait(drainTimeout) {
+			T.errorf("server: 关闭时仍有 %d 个在途请求未结束（已等待 %s），继续释放站点资源\n",
+				T.reqGate.len(), drainTimeout)
+		}
+	}
+
 	// 会话释放：锁外执行，用户 Defer 回调不再与 configMu 死锁
 	if sitePool != nil {
 		var wg sync.WaitGroup
-		T.updateSitePoolDel(nil, nil, &wg)
+		T.updateSitePoolDelIn(sitePool, nil, nil, &wg)
 		if !waitTimeout(&wg, sessionFreeWaitTimeout) {
 			T.errorf("server: 等待会话 Defer 超过 %s，放弃等待\n", sessionFreeWaitTimeout)
 		}
@@ -1805,7 +2089,7 @@ func (T *Group) Close() error {
 
 	T.configMu.Lock()
 	T.sitePool = nil
-	T.siteMan = nil
+	T.siteMan.Store(nil)
 	exit := T.exit
 	T.exit = nil
 	T.configMu.Unlock()

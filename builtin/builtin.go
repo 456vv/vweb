@@ -1178,8 +1178,17 @@ func Cap(a any) int {
 }
 
 // CopyStruct 浅复制：src 字段为空（nil 指针/slice/map 等）时不覆盖 dst。
+//
+// 仅复制可导出字段：目标中的未导出字段（含锁等运行时状态）不会被写入。
+// 需要复制未导出字段请使用 CopyStructUnexported（仅应在可信代码中使用）。
 func CopyStruct(dsc, src any, exclude func(name string, dsc, src reflect.Value) bool) error {
-	return copyStructTransactional(dsc, src, exclude, false)
+	return copyStructTransactional(dsc, src, exclude, false, false)
+}
+
+// CopyStructUnexported 与 CopyStruct 行为完全一致，但允许通过 unsafe 写入未导出但可寻址的字段。
+// 仅应在可信代码中使用。写入未导出字段可能破坏封装与类型不变量（如复制一把已使用的 sync.Mutex）。
+func CopyStructUnexported(dsc, src any, exclude func(name string, dsc, src reflect.Value) bool) error {
+	return copyStructTransactional(dsc, src, exclude, false, true)
 }
 
 func destNeedsInit(v reflect.Value) bool {
@@ -1212,9 +1221,18 @@ type copyVisit struct {
 }
 
 // CopyStructDeep 深复制：src 字段为空也写入 dst（结果可为 nil）。
+//
+// 仅复制可导出字段：目标中的未导出字段不会被写入。
+// 需要复制未导出字段请使用 CopyStructDeepUnexported（仅应在可信代码中使用）。
 func CopyStructDeep(dsc, src any, exclude func(name string, dsc, src reflect.Value) bool) error {
 	// 值改为目标 reflect.Value：碰到环时把指针指回已在拷贝的对象，而不是留零值。
-	return copyStructTransactional(dsc, src, exclude, true)
+	return copyStructTransactional(dsc, src, exclude, true, false)
+}
+
+// CopyStructDeepUnexported 与 CopyStructDeep 行为完全一致，但允许通过 unsafe 写入未导出但可寻址的字段。
+// 仅应在可信代码中使用。
+func CopyStructDeepUnexported(dsc, src any, exclude func(name string, dsc, src reflect.Value) bool) error {
+	return copyStructTransactional(dsc, src, exclude, true, true)
 }
 
 // copyStructTransactional 是 CopyStruct/CopyStructDeep 的共同入口。
@@ -1230,7 +1248,7 @@ func CopyStructDeep(dsc, src any, exclude func(name string, dsc, src reflect.Val
 //   - 浅拷贝不传 visited，深拷贝每次独立分配 map；
 //   - 如果 trySet(shadow, dv) 因极少数非法反射状态失败，
 //     退回旧实现路径以保证兼容性（此时事务性让位于旧行为）。
-func copyStructTransactional(dsc, src any, exclude func(name string, dsc, src reflect.Value) bool, deep bool) error {
+func copyStructTransactional(dsc, src any, exclude func(name string, dsc, src reflect.Value) bool, deep bool, allowUnexported bool) error {
 	dv := asValue(dsc)
 	sv := asValue(src)
 	if !dv.IsValid() || !sv.IsValid() {
@@ -1253,11 +1271,11 @@ func copyStructTransactional(dsc, src any, exclude func(name string, dsc, src re
 	//   - 能通过 makeSettable（unsafe）处理则先处理；
 	//   - 仍不行则退回 copyStruct，让调用方收到原实现的精确错误。
 	if !dv.CanSet() {
-		if dv.CanAddr() && unsafeExportEnabled() {
-			dv = makeSettable(dv, true)
+		if dv.CanAddr() && allowUnexported && unsafeExportEnabled() {
+			dv = makeSettable(dv, allowUnexported)
 		}
 		if !dv.CanSet() {
-			return copyStruct(dv, sv, "", exclude, deep, copyStructVisited(deep))
+			return copyStruct(dv, sv, "", exclude, deep, copyStructVisited(deep), allowUnexported)
 		}
 	}
 
@@ -1265,21 +1283,24 @@ func copyStructTransactional(dsc, src any, exclude func(name string, dsc, src re
 	shadow := reflect.New(dv.Type()).Elem()
 
 	// 纯值类型结构体用廉价浅拷贝；含引用类型时才做真正的深拷贝，保证事务性。
+	// shadow 初始化必须保留未导出字段（allowUnexported=true）：提交时是整值
+	// dv.Set(shadow)，若 shadow 未导出字段为清零值，会把 dst 的未导出字段一并清零。
+	// 该路径只读源、不写用户内存，不构成封装突破。
 	var err error
 	if needsDeepShadow(dv.Type()) {
-		err = cloneElemInto(shadow, dv, "", nil, make(map[copyVisit]reflect.Value), 0)
+		err = cloneElemInto(shadow, dv, "", nil, make(map[copyVisit]reflect.Value), 0, true)
 	} else {
 		err = trySet(shadow, dv)
 	}
 	if err != nil {
 		// 极少数情况（如 dst 内部状态非法）：退回旧实现，事务性让位于兼容性。
-		return copyStruct(dv, sv, "", exclude, deep, copyStructVisited(deep))
+		return copyStruct(dv, sv, "", exclude, deep, copyStructVisited(deep), allowUnexported)
 	}
 
 	// 2. 在 shadow 上执行原 copyStruct。
 	//    所有字段级 Set 只作用于 shadow，dst 保持不变。
 	//    失败时 dst 完全未被触碰，直接返回错误即可。
-	if err := copyStruct(shadow, sv, "", exclude, deep, copyStructVisited(deep)); err != nil {
+	if err := copyStruct(shadow, sv, "", exclude, deep, copyStructVisited(deep), allowUnexported); err != nil {
 		return err
 	}
 
@@ -1400,7 +1421,7 @@ func assignConverted(dst, src reflect.Value) error {
 
 // cloneElemInto 把 src 树拷贝进已可设置的 dst。
 // channel/func 无法克隆，仍共享。visited 只保留祖先链，兄弟共享会各拷一份。
-func cloneElemInto(dst, src reflect.Value, name string, exclude func(string, reflect.Value, reflect.Value) bool, visited map[copyVisit]reflect.Value, depth int) error {
+func cloneElemInto(dst, src reflect.Value, name string, exclude func(string, reflect.Value, reflect.Value) bool, visited map[copyVisit]reflect.Value, depth int, allowUnexported bool) error {
 	if depth > maxConvertDepth {
 		return fmt.Errorf("copy: recursion limit exceeded")
 	}
@@ -1409,7 +1430,7 @@ func cloneElemInto(dst, src reflect.Value, name string, exclude func(string, ref
 	}
 	if !dst.CanSet() {
 		if dst.CanAddr() {
-			dst = makeSettable(dst, true)
+			dst = makeSettable(dst, allowUnexported)
 		}
 		if !dst.CanSet() {
 			return nil
@@ -1420,9 +1441,9 @@ func cloneElemInto(dst, src reflect.Value, name string, exclude func(string, ref
 	}
 	switch dst.Kind() {
 	case reflect.Pointer:
-		return clonePtrInto(dst, src, name, exclude, visited, depth)
+		return clonePtrInto(dst, src, name, exclude, visited, depth, allowUnexported)
 	case reflect.Interface:
-		return cloneIfaceInto(dst, src, name, exclude, visited, depth)
+		return cloneIfaceInto(dst, src, name, exclude, visited, depth, allowUnexported)
 	case reflect.Struct:
 		sv := src
 		if sv.Kind() == reflect.Pointer || sv.Kind() == reflect.Interface {
@@ -1432,7 +1453,7 @@ func cloneElemInto(dst, src reflect.Value, name string, exclude func(string, ref
 			sv = sv.Elem()
 		}
 		if sv.Kind() == reflect.Struct {
-			return copyStruct(dst, sv, name, exclude, true, visited)
+			return copyStruct(dst, sv, name, exclude, true, visited, allowUnexported)
 		}
 		return assignConverted(dst, src)
 	case reflect.Slice:
@@ -1449,7 +1470,7 @@ func cloneElemInto(dst, src reflect.Value, name string, exclude func(string, ref
 		n := sv.Len()
 		nv := reflect.MakeSlice(dst.Type(), n, n)
 		for j := range n {
-			if err := cloneElemInto(nv.Index(j), sv.Index(j), name, exclude, visited, depth+1); err != nil {
+			if err := cloneElemInto(nv.Index(j), sv.Index(j), name, exclude, visited, depth+1, allowUnexported); err != nil {
 				return err
 			}
 		}
@@ -1463,7 +1484,7 @@ func cloneElemInto(dst, src reflect.Value, name string, exclude func(string, ref
 			return assignConverted(dst, src)
 		}
 		for j := range dst.Len() {
-			if err := cloneElemInto(dst.Index(j), sv.Index(j), name, exclude, visited, depth+1); err != nil {
+			if err := cloneElemInto(dst.Index(j), sv.Index(j), name, exclude, visited, depth+1, allowUnexported); err != nil {
 				return err
 			}
 		}
@@ -1487,7 +1508,7 @@ func cloneElemInto(dst, src reflect.Value, name string, exclude func(string, ref
 				return err
 			}
 			slot := reflect.New(dst.Type().Elem()).Elem()
-			if err := cloneElemInto(slot, iter.Value(), name, exclude, visited, depth+1); err != nil {
+			if err := cloneElemInto(slot, iter.Value(), name, exclude, visited, depth+1, allowUnexported); err != nil {
 				return err
 			}
 			if err := trySetMapIndex(mv, k, slot); err != nil {
@@ -1502,7 +1523,7 @@ func cloneElemInto(dst, src reflect.Value, name string, exclude func(string, ref
 	}
 }
 
-func clonePtrInto(dst, src reflect.Value, name string, exclude func(string, reflect.Value, reflect.Value) bool, visited map[copyVisit]reflect.Value, depth int) error {
+func clonePtrInto(dst, src reflect.Value, name string, exclude func(string, reflect.Value, reflect.Value) bool, visited map[copyVisit]reflect.Value, depth int, allowUnexported bool) error {
 	if src.Kind() == reflect.Interface {
 		if src.IsNil() {
 			return trySet(dst, reflect.Zero(dst.Type()))
@@ -1530,17 +1551,17 @@ func clonePtrInto(dst, src reflect.Value, name string, exclude func(string, refl
 				return err
 			}
 		}
-		return cloneElemInto(dst.Elem(), elem, name, exclude, visited, depth+1)
+		return cloneElemInto(dst.Elem(), elem, name, exclude, visited, depth+1, allowUnexported)
 	}
 	if dst.IsNil() {
 		if err := trySet(dst, reflect.New(dst.Type().Elem())); err != nil {
 			return err
 		}
 	}
-	return cloneElemInto(dst.Elem(), src, name, exclude, visited, depth+1)
+	return cloneElemInto(dst.Elem(), src, name, exclude, visited, depth+1, allowUnexported)
 }
 
-func cloneIfaceInto(dst, src reflect.Value, name string, exclude func(string, reflect.Value, reflect.Value) bool, visited map[copyVisit]reflect.Value, depth int) error {
+func cloneIfaceInto(dst, src reflect.Value, name string, exclude func(string, reflect.Value, reflect.Value) bool, visited map[copyVisit]reflect.Value, depth int, allowUnexported bool) error {
 	if src.Kind() == reflect.Interface {
 		if src.IsNil() {
 			return trySet(dst, reflect.Zero(dst.Type()))
@@ -1556,7 +1577,7 @@ func cloneIfaceInto(dst, src reflect.Value, name string, exclude func(string, re
 			return err
 		}
 	}
-	if err := cloneElemInto(box, src, name, exclude, visited, depth+1); err != nil {
+	if err := cloneElemInto(box, src, name, exclude, visited, depth+1, allowUnexported); err != nil {
 		return err
 	}
 	if !box.Type().AssignableTo(dst.Type()) {
@@ -1565,7 +1586,7 @@ func cloneIfaceInto(dst, src reflect.Value, name string, exclude func(string, re
 	return trySet(dst, box)
 }
 
-func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, dsc, src reflect.Value) bool, deep bool, visited map[copyVisit]reflect.Value) error {
+func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, dsc, src reflect.Value) bool, deep bool, visited map[copyVisit]reflect.Value, allowUnexported bool) error {
 	va := inDirect(dsc)
 	vb := inDirect(src)
 	if !va.IsValid() || !vb.IsValid() {
@@ -1584,7 +1605,7 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 	if !va.CanSet() && dsc.CanSet() {
 		tmp := reflect.New(va.Type()).Elem()
 		tmp.Set(va)
-		if err := copyStruct(tmp, vb, name, exclude, deep, visited); err != nil {
+		if err := copyStruct(tmp, vb, name, exclude, deep, visited, allowUnexported); err != nil {
 			return err
 		}
 		if tmp.Type().AssignableTo(dsc.Type()) || dsc.Kind() == reflect.Interface {
@@ -1629,8 +1650,12 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 			continue
 		}
 		if !avField.CanSet() && avField.CanAddr() {
-			// 跨包未导出但可寻址。NewAt 不依赖 flag 布局。
-			avField = makeSettable(avField, true)
+			// 未导出但可寻址。NewAt 不依赖 flag 布局。
+			avField = makeSettable(avField, allowUnexported)
+		}
+		if !avField.CanSet() {
+			// 未导出字段：仅 CopyStructUnexported/CopyStructDeepUnexported 可写，其余跳过。
+			continue
 		}
 		// 环：源指针指向祖先时直接接回目标，避免先分配一个空对象再跳过拷贝。
 		if deep && setVisitedPtr(avField, bvField, visited) {
@@ -1638,7 +1663,7 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 		}
 		// 深拷贝若落到后面的 Set(bvField)，指针和接口会与源共享。
 		if deep && (avField.Kind() == reflect.Pointer || avField.Kind() == reflect.Interface) {
-			if err := cloneElemInto(avField, bvField, fieldName+".", exclude, visited, 0); err != nil {
+			if err := cloneElemInto(avField, bvField, fieldName+".", exclude, visited, 0, allowUnexported); err != nil {
 				return err
 			}
 			continue
@@ -1656,7 +1681,7 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 		// 深度复制嵌套结构体（值类型）
 		if deep && afKind == reflect.Struct && bfKind == reflect.Struct {
 			// 嵌套路径应使用完整 fieldName，否则 exclude 前缀丢失。
-			if err := copyStruct(avField, bvField, fieldName+".", exclude, true, visited); err != nil {
+			if err := copyStruct(avField, bvField, fieldName+".", exclude, true, visited, allowUnexported); err != nil {
 				return err
 			}
 			continue
@@ -1667,7 +1692,7 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 			// 统一保证 avfi 可写（未导出字段 / 间接后的值）
 			ensureSettable := func(v reflect.Value) reflect.Value {
 				if !v.CanSet() && v.CanAddr() {
-					return makeSettable(v, true)
+					return makeSettable(v, allowUnexported)
 				}
 				return v
 			}
@@ -1711,7 +1736,7 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 				val := bfmr.Value()
 				if deep {
 					slot := reflect.New(afType.Elem()).Elem()
-					if err := cloneElemInto(slot, val, fieldName+".", exclude, visited, 0); err != nil {
+					if err := cloneElemInto(slot, val, fieldName+".", exclude, visited, 0, allowUnexported); err != nil {
 						return err
 					}
 					if err := trySetMapIndex(writeTo, key, slot); err != nil {
@@ -1756,7 +1781,7 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 				if deep {
 					target := avfi
 					if !target.CanSet() && target.CanAddr() {
-						target = makeSettable(target, true)
+						target = makeSettable(target, allowUnexported)
 					}
 					if target.CanSet() {
 						if err := trySet(target, reflect.Zero(target.Type())); err != nil {
@@ -1776,7 +1801,7 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 			elemDst := dstType.Elem()
 			if deep {
 				for j := range n {
-					if err := cloneElemInto(nv.Index(j), srcSlice.Index(j), fieldName+".", exclude, visited, 0); err != nil {
+					if err := cloneElemInto(nv.Index(j), srcSlice.Index(j), fieldName+".", exclude, visited, 0, allowUnexported); err != nil {
 						return err
 					}
 				}
@@ -1806,7 +1831,7 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 			default:
 				target := avfi
 				if !target.CanSet() && target.CanAddr() {
-					target = makeSettable(target, true)
+					target = makeSettable(target, allowUnexported)
 				}
 				if target.CanSet() && target.Type() == nv.Type() {
 					if err := trySet(target, nv); err != nil {
@@ -1815,7 +1840,7 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 				} else {
 					target = avField
 					if !target.CanSet() && target.CanAddr() {
-						target = makeSettable(target, true)
+						target = makeSettable(target, allowUnexported)
 					}
 					if target.CanSet() && (target.Type() == nv.Type() || target.Kind() == reflect.Interface) {
 						if err := trySet(target, nv); err != nil {
@@ -1835,7 +1860,7 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 			}
 			if deep {
 				for j := range avfi.Len() {
-					if err := cloneElemInto(avfi.Index(j), bvfi.Index(j), fieldName+".", exclude, visited, 0); err != nil {
+					if err := cloneElemInto(avfi.Index(j), bvfi.Index(j), fieldName+".", exclude, visited, 0, allowUnexported); err != nil {
 						return err
 					}
 				}
@@ -1850,7 +1875,7 @@ func copyStruct(dsc, src reflect.Value, name string, exclude func(name string, d
 		// 必须走 trySet（内部 makeExported），禁止直接 Set。
 		setField := func(dst, src reflect.Value) error {
 			if !dst.CanSet() && dst.CanAddr() {
-				dst = makeSettable(dst, true)
+				dst = makeSettable(dst, allowUnexported)
 			}
 			if !dst.CanSet() {
 				return nil

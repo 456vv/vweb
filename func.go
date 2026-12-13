@@ -22,6 +22,13 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 )
 
+// certRenewAhead 是“剩余寿命少于该值时，向 autocert 询问新证书”的固定阈值。
+//
+// 必须 ≤ autocert 自身的续期阈值（RenewBefore 或 寿命/3，封顶 30d），否则会出现
+// “快照已停止服务、autocert 还没续期”的空窗：30d 证书 + RenewBefore=0（阈值 10d）
+// → 3d 安全；90d 证书（阈值 30d）→ 安全；6d 短命证书（阈值 2d）→ 应改 1d。
+const certRenewAhead = 3 * 24 * time.Hour
+
 // AutoCert 自动从 Let's Encrypt 申请证书
 //
 //	ac *autocert.Manager	申请证书管理
@@ -45,7 +52,12 @@ func AutoCert(ac *autocert.Manager, tlsconf *tls.Config, handler http.Handler) h
 	prevGetCert := tlsconf.GetCertificate
 	tlsconf.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if hello.ServerName == "" {
-			return nil, errors.New("ssl server name is empty")
+			if prevGetCert != nil {
+				if cert, err := prevGetCert(hello); cert != nil || err != nil {
+					return cert, err
+				}
+			}
+			return nil, nil
 		}
 
 		// TLS-ALPN-01 验证握手必须由 autocert 应答
@@ -54,7 +66,6 @@ func AutoCert(ac *autocert.Manager, tlsconf *tls.Config, handler http.Handler) h
 		}
 
 		now := time.Now()
-		renewAt := now.Add(ac.RenewBefore)
 
 		certMu.Lock()
 		pos := -1
@@ -71,13 +82,14 @@ func AutoCert(ac *autocert.Manager, tlsconf *tls.Config, handler http.Handler) h
 				cert.Leaf = leaf
 			}
 			if hello.SupportsCertificate(cert) == nil {
-				if !now.Before(cert.Leaf.NotBefore) && !renewAt.After(cert.Leaf.NotAfter) {
-					// 返回副本：之后替换 certs[pos] 不会改写正在握手中使用的对象。
+				// 已生效且剩余寿命大于 certRenewAhead：直接服务，返回副本
+				//（之后替换 certs[pos] 不会改写正在握手中使用的对象）。
+				if !now.Before(cert.Leaf.NotBefore) && now.Before(cert.Leaf.NotAfter.Add(-certRenewAhead)) {
 					c := *cert
 					certMu.Unlock()
 					return &c, nil
 				}
-				pos = i // 记录即将过期的证书位置（包含 0 号位）
+				pos = i // 剩余不足或尚未生效：记录替换位置（包含 0 号位）
 			}
 		}
 		certMu.Unlock()

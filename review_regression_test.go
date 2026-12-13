@@ -17,7 +17,7 @@ func TestReviewSessionReturnsActualNilInterface(t *testing.T) {
 
 func TestReviewRouteRegexMatchesDirectory(t *testing.T) {
 	rt := new(Route)
-	rt.HandleFunc("^/items/.*/$", func(
+	rt.Func("^/items/.*/$", func(
 		w http.ResponseWriter,
 		r *http.Request,
 	) {

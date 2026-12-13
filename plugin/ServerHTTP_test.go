@@ -16,7 +16,7 @@ func Test_Server_HTTP_1(t *testing.T) {
 	sendTest := []byte("test")
 	sh := NewServerHTTP()
 	defer sh.Close()
-	sh.Route.HandleFunc("^/(\\d+)$", func(rw http.ResponseWriter, r *http.Request) {
+	sh.Route.Func("^/(\\d+)$", func(rw http.ResponseWriter, r *http.Request) {
 		rw.Write(sendTest)
 	})
 	sh.Addr = "127.0.0.1:0"
@@ -50,7 +50,7 @@ func Test_Server_HTTP_2(t *testing.T) {
 	defer netListener.Close()
 
 	sh := NewServerHTTP()
-	sh.Route.HandleFunc("/(\\d+)$", func(rw http.ResponseWriter, r *http.Request) {
+	sh.Route.Func("/(\\d+)$", func(rw http.ResponseWriter, r *http.Request) {
 		rw.Write(sendTest)
 	})
 	go sh.Serve(netListener)
@@ -82,7 +82,7 @@ func Test_Server_HTTP_3(t *testing.T) {
 	}
 	defer netListener.Close()
 	serverHTTP := NewServerHTTP()
-	serverHTTP.Route.HandleFunc("/123", func(rw http.ResponseWriter, r *http.Request) {
+	serverHTTP.Route.Func("/123", func(rw http.ResponseWriter, r *http.Request) {
 		rw.Write(sendTest)
 	})
 	go serverHTTP.Serve(netListener)
@@ -114,7 +114,7 @@ func Test_Server_HTTP_4(t *testing.T) {
 	}
 	defer netListener.Close()
 	serverHTTP := NewServerHTTP()
-	serverHTTP.Route.HandleFunc("/123", func(rw http.ResponseWriter, r *http.Request) {
+	serverHTTP.Route.Func("/123", func(rw http.ResponseWriter, r *http.Request) {
 		rw.Write(sendTest)
 	})
 

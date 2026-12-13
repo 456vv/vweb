@@ -1,7 +1,6 @@
 package vweb
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -200,6 +199,12 @@ func (T *serverHandlerStaticHeader) setContentRange(r string) {
 type ServerHandlerStatic struct {
 	RootPath, PagePath string
 	PageExpired        int64 // 缓存过期时长（单位：秒），0则不缓存
+	// FollowSymlinks 符号链接处理策略：
+	//   false（零值默认）：拒绝符号链接——请求路径中任何组件是符号链接都返回 403
+	//     （nginx disable_symlinks on 语义，无需部署信任声明）；
+	//   true：跟随符号链接但限制在根目录内（os.Root 内核级保证），
+	//     指向根目录外的符号链接返回 403。
+	FollowSymlinks bool
 }
 
 // 可选缓冲区池，降低高并发下的分配压力
@@ -213,10 +218,16 @@ var copyBufPool = sync.Pool{
 // ServeHTTP 实现 http.Handler 接口，处理文件读取与响应。
 //
 // 两阶段设计：
-//  1. os.Stat + 基础头 + 缓存协商：命中 304 直接返回，不 Open 文件；
+//  1. 受限 Stat + 基础头 + 缓存协商：命中 304 直接返回，不 Open 文件；
+//     阶段 A 同时执行符号链接策略（FollowSymlinks）与非常规文件（FIFO/设备/目录）拒绝；
 //  2. 未命中才 Open，并用 fstat 与第一阶段 Stat 对比；若文件在 Stat 与 Open
 //     之间被替换（mtime/size 变化），用新 fileInfo 重做缓存协商与 Range 解析，
 //     保证 Content-Length、ETag、Range 与正文读的是同一个文件版本（S1）。
+//
+// 路径解析不再做逐组件 EvalSymlinks（VW-08）：FollowSymlinks=true 时由
+// os.Root 内核级限定（openat2 RESOLVE_BENEATH），false 时由
+// openat2 RESOLVE_NO_SYMLINKS / 逐组件 Lstat 拒绝符号链接，
+// 单次请求的路径解析 syscall 从 O(深度) 降为 O(1)。
 func (T *ServerHandlerStatic) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	// 仅允许安全方法
 	switch req.Method {
@@ -228,23 +239,30 @@ func (T *ServerHandlerStatic) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 		return
 	}
 
-	_, fileAbs, err := resolvePagePath(T.RootPath, T.PagePath, req.URL.Path, "index.html")
+	// 词法规范化（纯字符串，0 次 syscall）：消解 ".."、拒绝绝对路径/UNC/盘符。
+	pagePath, err := cleanPagePath(T.PagePath, req.URL.Path, "index.html")
 	if err != nil {
-		switch {
-		case errors.Is(err, errInvalidRootPath):
-			http.Error(rw, err.Error(), http.StatusInternalServerError)
-		case errors.Is(err, errSymlinkFailure):
-			http.Error(rw, "Forbidden", http.StatusForbidden) // ← root 不存在也走这里
-		default:
-			http.Error(rw, err.Error(), http.StatusNotFound)
-		}
+		http.Error(rw, err.Error(), http.StatusNotFound)
 		return
 	}
 
-	// ---------- 阶段 A：os.Stat + 缓存协商（不 Open） ----------
-	statInfo, err := os.Stat(fileAbs)
+	// 打开受限根目录句柄（1 次 syscall）。RootPath 为空等价于当前工作目录。
+	rootPath := T.RootPath
+	if rootPath == "" {
+		rootPath = "."
+	}
+	sr, err := openStaticRoot(rootPath, T.FollowSymlinks)
 	if err != nil {
-		http.Error(rw, "File not found", http.StatusNotFound)
+		http.Error(rw, "vweb: invalid RootPath", http.StatusInternalServerError)
+		return
+	}
+	defer sr.Close()
+
+	// ---------- 阶段 A：受限 Stat + 缓存协商（不 Open 目标文件） ----------
+	statInfo, err := sr.stat(pagePath)
+	if err != nil {
+		code, msg := staticStatus(rootPath, pagePath, err)
+		http.Error(rw, msg, code)
 		return
 	}
 	if statInfo.IsDir() {
@@ -257,34 +275,28 @@ func (T *ServerHandlerStatic) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 		return
 	}
 
-	sh := T.newHeader(rw, statInfo, fileAbs)
+	sh := T.newHeader(rw, statInfo, pagePath)
 	if T.notModified(rw, req, sh) {
 		return // 304，不 Open
 	}
 
 	// ---------- 阶段 B：Open + fstat，响应头与正文读同一句柄 ----------
-	file, err := os.Open(fileAbs)
+	file, err := sr.open(pagePath)
 	if err != nil {
-		switch {
-		case os.IsNotExist(err):
-			http.Error(rw, "File not found", http.StatusNotFound)
-		case os.IsPermission(err):
-			http.Error(rw, "Forbidden", http.StatusForbidden)
-		default:
-			http.Error(rw, "Failed to open file", http.StatusInternalServerError)
-		}
+		code, msg := staticStatus(rootPath, pagePath, err)
+		http.Error(rw, msg, code)
 		return
 	}
 	defer file.Close()
 
 	fileInfo, err := file.Stat()
-	if err != nil || !fileInfo.Mode().IsRegular() {
+	if err != nil || fileInfo.IsDir() || !fileInfo.Mode().IsRegular() {
 		http.Error(rw, "Forbidden", http.StatusForbidden)
 		return
 	}
 	if !sameFile(statInfo, fileInfo) {
 		// Stat 与 Open 之间文件被替换：重建头并重做缓存协商。
-		sh = T.newHeader(rw, fileInfo, fileAbs)
+		sh = T.newHeader(rw, fileInfo, pagePath)
 		if T.notModified(rw, req, sh) {
 			return
 		}
@@ -294,7 +306,7 @@ func (T *ServerHandlerStatic) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 	if !ok {
 		return
 	}
-	T.body(rw, blocks, sh.fileInfo, file, fileAbs)
+	T.body(rw, blocks, sh.fileInfo, file, pagePath)
 }
 
 // newHeader 创建 sh 并设置基础响应头（不含 Content-Length）。

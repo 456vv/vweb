@@ -42,8 +42,14 @@ func newTestProxy(t *testing.T, conf config.SiteProxy) *proxyClient {
 
 func doForward(t *testing.T, c *proxyClient, target string, req *http.Request, site *config.Site) *httptest.ResponseRecorder {
 	t.Helper()
+
+	u, isRuote := proxyRouteTarget(target, req.URL.RawQuery)
+	if !isRuote {
+		t.Fatal("proxyRouteTarget 未正确解析路由目标")
+	}
+
 	rec := httptest.NewRecorder()
-	if err := c.forward(rec, req, target, site); err != nil {
+	if err := c.forward(rec, req, u, site); err != nil {
 		t.Fatalf("forward 返回错误: %v", err)
 	}
 	return rec
@@ -53,10 +59,8 @@ func TestProxyClientForward_Basic(t *testing.T) {
 	upstream := httptest.NewServer(echoUpstream())
 	defer upstream.Close()
 
-	c := newTestProxy(t, config.SiteProxy{})
-	rec := doForward(t, c, upstream.URL+"/api/v1",
-		httptest.NewRequest("POST", "http://site.example/api/v1?a=1&b=2", strings.NewReader("payload")), nil)
-
+	c := newTestProxy(t, config.SiteProxy{XForwardedEnable: true})
+	rec := doForward(t, c, upstream.URL+"/api/v1", httptest.NewRequest("POST", "http://site.example/api/v1?a=1&b=2", strings.NewReader("payload")), nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("Code = %d, 期望 200", rec.Code)
 	}
@@ -100,24 +104,10 @@ func TestProxyClientForward_DisabledForwarded(t *testing.T) {
 	upstream := httptest.NewServer(echoUpstream())
 	defer upstream.Close()
 
-	c := newTestProxy(t, config.SiteProxy{DisableForwarded: true})
+	c := newTestProxy(t, config.SiteProxy{XForwardedEnable: false})
 	rec := doForward(t, c, upstream.URL+"/x", httptest.NewRequest("GET", "http://site.example/x", nil), nil)
 	if strings.Contains(rec.Body.String(), "xff=192.0.2.1") {
 		t.Error("Forwarded 关闭后不应写 X-Forwarded-For")
-	}
-}
-
-func TestProxyClientForward_BadGateway(t *testing.T) {
-	c := newTestProxy(t, config.SiteProxy{})
-
-	rec := doForward(t, c, "ftp://api.internal/x", httptest.NewRequest("GET", "http://site.example/x", nil), nil)
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("非法目标应 502，得到 %d", rec.Code)
-	}
-
-	rec = doForward(t, c, "http://127.0.0.1:1/x", httptest.NewRequest("GET", "http://site.example/x", nil), nil)
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("上游不可达应 502，得到 %d", rec.Code)
 	}
 }
 
@@ -140,11 +130,7 @@ func TestProxyClientForward_ClientDisconnectIsSilent(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	req := httptest.NewRequest("GET", "http://site.example/x", nil).WithContext(ctx)
-
-	rec := httptest.NewRecorder()
-	if err := c.forward(rec, req, "http://127.0.0.1:1/x", nil); err != nil {
-		t.Fatalf("客户端已断开不应返回错误，得到 %v", err)
-	}
+	rec := doForward(t, c, "http://127.0.0.1:1/x", req, nil)
 	if rec.Body.Len() != 0 {
 		t.Errorf("客户端已断开时不应写响应体，得到 %q", rec.Body.String())
 	}
@@ -163,13 +149,13 @@ func TestProxyClientForward_ErrorPage(t *testing.T) {
 		ErrorPage: map[string]string{"502": "upstream.html"},
 	}
 
-	c := newTestProxy(t, config.SiteProxy{})
+	c := newTestProxy(t, config.SiteProxy{ErrorPageEnabled: true})
 	rec := doForward(t, c, "http://127.0.0.1:1/x", httptest.NewRequest("GET", "http://site.example/x", nil), site)
 	if rec.Code != http.StatusBadGateway || rec.Body.String() != "upstream down" {
 		t.Errorf("未使用站点错误页: code=%d body=%q", rec.Code, rec.Body.String())
 	}
 
-	cOff := newTestProxy(t, config.SiteProxy{DisableErrorPage: true})
+	cOff := newTestProxy(t, config.SiteProxy{})
 	rec = doForward(t, cOff, "http://127.0.0.1:1/x", httptest.NewRequest("GET", "http://site.example/x", nil), site)
 	if rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), "upstream down") {
 		t.Errorf("DisableErrorPage 后不应使用错误页: code=%d body=%q", rec.Code, rec.Body.String())
@@ -258,12 +244,16 @@ func TestProxyClientForward_WebSocketUpgrade(t *testing.T) {
 
 	// 用真实服务器触发 Hijack，验证升级通道完整可用。
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := c.forward(w, r, target, nil); err != nil {
+		u, isRuote := proxyRouteTarget(target, r.URL.RawQuery)
+		if !isRuote {
+			t.Fatal("proxyRouteTarget 未正确解析路由目标")
+		}
+
+		if err := c.forward(w, r, u, nil); err != nil {
 			t.Errorf("forward(upgrade): %v", err)
 		}
 	}))
 	defer gateway.Close()
-
 	conn, err := net.Dial("tcp", strings.TrimPrefix(gateway.URL, "http://"))
 	if err != nil {
 		t.Fatal(err)
@@ -317,116 +307,56 @@ func TestProxyClientForward_UpgradeWithoutHijacker(t *testing.T) {
 	req.Header.Set("Upgrade", "echo")
 	req.Header.Set("Connection", "Upgrade")
 
-	if err := c.forward(rec, req, upstream.URL+"/ws", nil); err == nil {
-		t.Error("ResponseWriter 不支持 Hijack 时应报错")
+	u, isRuote := proxyRouteTarget(upstream.URL+"/ws", req.URL.RawQuery)
+	if !isRuote {
+		t.Fatal("proxyRouteTarget 未正确解析路由目标")
+	}
+
+	if err := c.forward(rec, req, u, nil); err != nil {
+		t.Fatalf("不支持 Hijack 属于已处理完，不应返回错误: %v", err)
+	}
+
+	if rec.Code != http.StatusNotImplemented {
+		t.Errorf("Code = %d, 期望 501", rec.Code)
 	}
 }
 
 func TestProxySetResolve(t *testing.T) {
-	fb := &proxySet{def: newTestProxy(t, config.SiteProxy{}), byName: map[string]*proxyClient{}}
-
 	site := config.Site{
 		Proxy: map[string]config.SiteProxy{
 			"default": {Protocols: []string{"http1"}},
 			"legacy":  {Protocols: []string{"http1"}},
 		},
 	}
-	ps, err := newProxySet(site, fb, nil)
+	ps, err := newProxySet(site.Proxy, nil)
 	if err != nil {
 		t.Fatalf("newProxySet: %v", err)
 	}
-	if ps.def == fb.def {
-		t.Error("站点配置了 default，不应沿用回退集合")
-	}
-	if ps.resolve("legacy") == nil || ps.resolve("legacy") == ps.def {
+	if ps.resolve("legacy") == nil {
 		t.Error("按名字解析失败")
 	}
-	if got := ps.resolve("unknown"); got == nil || got != ps.def {
-		t.Error("未配置名字应回落到站点 default")
+	if ps.resolve("default") == nil {
+		t.Error("按名字解析失败")
 	}
-	if got := ps.resolve(""); got == nil || got != ps.def {
-		t.Error("空名字应回落到站点 default")
+	if ps.resolve("") == nil {
+		t.Error("按名字解析失败")
 	}
-}
-
-func TestProxySetEmptyUsesFallback(t *testing.T) {
-	fb := &proxySet{def: newTestProxy(t, config.SiteProxy{}), byName: map[string]*proxyClient{}}
-	fb.byName["default"] = fb.def
-
-	ps, err := newProxySet(config.Site{}, fb, nil)
-	if err != nil {
-		t.Fatalf("newProxySet: %v", err)
-	}
-	if ps != fb {
-		t.Error("未配置 Proxy 时应直接沿用回退集合")
+	if ps.resolve("err") != nil {
+		t.Error("空名字不存在，应该返回nil")
 	}
 }
 
 func TestProxySetCloseClosesAll(t *testing.T) {
 	rt := &countingRoundTripper{}
 	ps := &proxySet{
-		def: &proxyClient{name: "default", rt: rt},
 		byName: map[string]*proxyClient{
 			"a": {name: "a", rt: rt},
 			"b": {name: "b", rt: rt},
 		},
 	}
 	ps.close()
-	if got := rt.closes.Load(); got != 3 {
-		t.Errorf("CloseIdleConnections 调用次数 = %d, 期望 3", got)
-	}
-}
-
-func TestProxySetBuildSkipsInvalidName(t *testing.T) {
-	fb := &proxySet{def: newTestProxy(t, config.SiteProxy{})}
-	fb.byName = map[string]*proxyClient{"default": fb.def}
-
-	site := config.Site{Proxy: map[string]config.SiteProxy{
-		"default": {Protocols: []string{"http1"}},
-		"bad":     {Protocols: []string{"nope"}},
-	}}
-	ps, err := newProxySet(site, fb, nil)
-	if err == nil {
-		t.Fatal("非法 Protocols 应返回错误")
-	}
-	if _, ok := ps.byName["bad"]; ok {
-		t.Error("非法条目不应被注册")
-	}
-	if ps.def == nil {
-		t.Error("默认条目不应缺失")
-	}
-}
-
-func TestCompileForwardsBindsProxy(t *testing.T) {
-	g := NewGroup()
-	ps := &proxySet{def: &proxyClient{name: "default", rt: &noopRoundTripper{}}, byName: map[string]*proxyClient{
-		"legacy": {name: "legacy", rt: &noopRoundTripper{}},
-	}}
-	ps.byName["default"] = ps.def
-
-	cSite := config.Site{
-		Forward: map[string]config.SiteForwards{
-			"site.example": {List: []config.SiteForward{
-				{Status: true, Path: []string{"^/api/(.*)$"}, RePath: "http://api.internal/$1", End: true, Proxy: "legacy"},
-				{Status: true, Path: []string{"^/old/(.*)$"}, RePath: "/legacy/$1", End: true},
-				{Status: true, Path: []string{"^/no/(.*)$"}, RePath: "ftp://bad/$1", End: true},
-			}},
-		},
-	}
-	forwards := g.compileForwards(&cSite, ps)
-
-	rules := forwards["site.example"]
-	if len(rules) != 3 {
-		t.Fatalf("规则数 = %d, 期望 3", len(rules))
-	}
-	if rules[0].proxy == nil || rules[0].proxy.name != "legacy" {
-		t.Errorf("规则应绑定 legacy: %+v", rules[0].proxy)
-	}
-	if rules[1].proxy == nil || rules[1].proxy.name != "default" {
-		t.Errorf("未指定 Proxy 的规则应绑定默认: %+v", rules[1].proxy)
-	}
-	if rules[2].proxy != nil {
-		t.Errorf("非法目标不应绑定代理: %+v", rules[2].proxy)
+	if got := rt.closes.Load(); got != 2 {
+		t.Errorf("CloseIdleConnections 调用次数 = %d, 期望 2", got)
 	}
 }
 
@@ -512,9 +442,12 @@ func TestServeHTTP_ForwardToExternalURL(t *testing.T) {
 		Identity:  "example",
 		Host:      []string{"site.example"},
 		Directory: config.SiteDirectory{Root: t.TempDir()},
+		Proxy: map[string]config.SiteProxy{
+			"a": {},
+		},
 		Forward: map[string]config.SiteForwards{
 			"site.example": {List: []config.SiteForward{
-				{Status: true, Path: []string{"^/api/(.*)$"}, RePath: upstream.URL + "/$1", End: true},
+				{Status: true, Path: []string{"^/api/(.*)$"}, RePath: upstream.URL + "/$1", End: true, Proxy: "a"},
 			}},
 		},
 	}
@@ -563,56 +496,5 @@ func TestServeHTTP_ForwardWithoutEnd(t *testing.T) {
 	g.serveHTTP(rec, httptest.NewRequest("GET", "http://site.example/ext/v1", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "path=/v1") {
 		t.Errorf("End=false 的绝对 URL 未转发: code=%d body=%q", rec.Code, rec.Body.String())
-	}
-}
-
-func TestUpdateSitePoolAdd_HotReloadClosesOldProxies(t *testing.T) {
-	g := NewGroup()
-	defer g.Close()
-
-	cSite := config.Site{
-		Status:    true,
-		Identity:  "example",
-		Host:      []string{"site.example"},
-		Directory: config.SiteDirectory{Root: t.TempDir()},
-		Proxy:     map[string]config.SiteProxy{"default": {Protocols: []string{"http1"}}},
-	}
-	g.updateSitePoolAdd(cSite)
-
-	se := getSiteExtend(g.sitePool.NewSite("example"))
-	if se == nil {
-		t.Fatal("站点扩展未初始化")
-	}
-	se.configMu.RLock()
-	old := se.proxies
-	se.configMu.RUnlock()
-	if old == nil || old.def == nil {
-		t.Fatal("代理集合未发布")
-	}
-
-	counter := &countingRoundTripper{}
-	old.def.rt = counter
-
-	// 改配置触发重新发布，旧集合应被回收。
-	cSite.Proxy["default"] = config.SiteProxy{Protocols: []string{"http1"}, MaxIdleConnsPerHost: 8}
-	g.updateSitePoolAdd(cSite)
-
-	if got := counter.closes.Load(); got != 1 {
-		t.Errorf("旧代理集合未回收，CloseIdleConnections 次数 = %d", got)
-	}
-}
-
-func TestGroupCloseClosesDefaultProxy(t *testing.T) {
-	g := NewGroup()
-	counter := &countingRoundTripper{}
-	pc := &proxyClient{name: defaultProxyName, rt: counter}
-	g.def.Store(&proxySet{def: pc, byName: map[string]*proxyClient{defaultProxyName: pc}})
-	g.run.Store(true) // 模拟已启动，Close 才会正常返回
-
-	if err := g.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if got := counter.closes.Load(); got != 1 {
-		t.Errorf("默认代理未回收，CloseIdleConnections 次数 = %d", got)
 	}
 }

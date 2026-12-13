@@ -387,6 +387,43 @@ func TestGroup_UpdateConfig_Nil(t *testing.T) {
 	}
 }
 
+// TestGroup_UpdateConfig_ConnectProxy 加载期校验：CONNECT 网关的 Proxy 引用名
+// 必须在 Sites.Public.Proxy 中显式配置（空名等价于 "default"），否则拒绝更新；
+// Connect.Status=false 时网关关闭，跳过校验。
+func TestGroup_UpdateConfig_ConnectProxy(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   bool
+		proxy    string
+		pubProxy map[string]config.SiteProxy
+		wantErr  bool
+	}{
+		{"空名+无 default 拒绝", true, "", nil, true},
+		{"空名+空 map 拒绝", true, "", map[string]config.SiteProxy{}, true},
+		{"default+无 default 拒绝", true, "default", nil, true},
+		{"default+有 default 通过", true, "default", map[string]config.SiteProxy{"default": {}}, false},
+		{"空名+有 default 拒绝", true, "", map[string]config.SiteProxy{"default": {}}, true},
+		{"未知名拒绝", true, "corp", map[string]config.SiteProxy{"default": {}}, true},
+		{"未知名存在于 map 通过", true, "corp", map[string]config.SiteProxy{"corp": {}}, false},
+		{"带空格键名按规范化匹配", true, "default", map[string]config.SiteProxy{" default ": {}}, false},
+		{"带空格 Proxy 名按规范化匹配", true, " default ", map[string]config.SiteProxy{"default": {}}, false},
+		{"Status=false 跳过校验", false, "ghost", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewGroup()
+			defer g.Close()
+			conf := &config.Config{}
+			conf.Sites.Public.Connect = config.SiteConnect{Status: tt.status, Proxy: tt.proxy}
+			conf.Sites.Public.Proxy = tt.pubProxy
+			err := g.UpdateConfig(conf)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("UpdateConfig err = %v, wantErr = %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestServer_millis_Overflow(t *testing.T) {
 	if d := millis(math.MaxInt64); d < 0 {
 		t.Fatalf("溢出为负：%v", d)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +23,7 @@ import (
 	"github.com/456vv/vconnpool/v3"
 	"github.com/456vv/vweb/v3"
 	"github.com/456vv/vweb/v3/builtin"
+	"github.com/456vv/vweb/v3/proxy"
 	"github.com/goccy/go-yaml"
 	"github.com/pelletier/go-toml/v2"
 )
@@ -203,7 +206,9 @@ type SiteProxy struct {
 	// ---------- 传输层 ----------
 	ProxyURL               string         `yaml:"ProxyURL"`               // 代理 URL（可含用户密码或 socks5），空=环境代理
 	LocalAddr              string         `yaml:"LocalAddr"`              // 本地拨号 IP
-	Timeout                int64          `yaml:"Timeout"`                // 拨号超时（毫秒）
+	DialTimeout            int64          `yaml:"DialTimeout"`            // 拨号超时（毫秒）
+	DataTimeout            int64          `yaml:"DataTimeout"`            // 数据读写超时（毫秒）
+	HalfCloseTimeout       int64          `yaml:"HalfCloseTimeout"`       // 半关闭后的静默收尾窗口（毫秒），0=30s，负数=沿用 DataTimeout（DataTimeout 不限时仍取 30s）
 	KeepAlive              int64          `yaml:"KeepAlive"`              // 连接保活间隔（毫秒）
 	FallbackDelay          int64          `yaml:"FallbackDelay"`          // 双栈回退延时（毫秒）
 	TLS                    *SitePluginTLS `yaml:"TLS"`                    // 上游 TLS
@@ -221,11 +226,12 @@ type SiteProxy struct {
 	WriteBufferSize        int            `yaml:"WriteBufferSize"`        // 写缓冲大小
 	ForceAttemptHTTP2      bool           `yaml:"ForceAttemptHTTP2"`      // 自定义 TLS/Dial 时仍尝试 HTTP/2
 
-	// ---------- 转发策略 ----------
-	HostMode         string `yaml:"HostMode"`         // preserve|target，默认 target
-	DisableForwarded bool   `yaml:"DisableForwarded"` // 关闭 X-Forwarded-* 补全
-	DisableErrorPage bool   `yaml:"DisableErrorPage"` // 失败时不使用站点错误页
-	MaxBodySize      int64  `yaml:"MaxBodySize"`      // 请求体上限（字节），0=不限
+	// ---------- 转发策略 （tcp:// && CONNECT && http(s)://)----------
+	HostMode         string      `yaml:"HostMode"`           // preserve|target，默认 target
+	XForwardedEnable bool        `yaml:"XForwardedEnable"`   // 开启 X-Forwarded-* 补全
+	ErrorPageEnabled bool        `yaml:"ErrorPageEnabled"`   // 失败时默认不使用站点错误页
+	MaxBodySize      int64       `yaml:"MaxBodySize"`        // 请求体上限（字节），0=不限
+	ReqHeader        http.Header `yaml:"ProxyConnectHeader"` // 隧道经 HTTP 代理时 CONNECT 的附加标头
 }
 
 // clone 深拷贝，避免多个站点共享 Protocols/TLS 等引用类型。
@@ -240,29 +246,87 @@ func (T *SiteProxy) clone() *SiteProxy {
 	if T.TLS != nil {
 		cp.TLS = T.TLS.clone()
 	}
+	if T.ReqHeader != nil {
+		cp.ReqHeader = T.ReqHeader.Clone()
+	}
 	return &cp
 }
 
 // HostModeValue 返回解析后的 HostMode；非法值回落到 target（构造期会另行报错）。
-func (T *SiteProxy) HostModeValue() vweb.HostMode {
+func (T *SiteProxy) HostModeValue() proxy.HostMode {
 	if T == nil {
-		return vweb.HostModeTarget
+		return proxy.HostModeTarget
 	}
-	m, err := vweb.ParseHostMode(T.HostMode)
+	m, err := proxy.ParseHostMode(T.HostMode)
 	if err != nil {
-		return vweb.HostModeTarget
+		return proxy.HostModeTarget
 	}
 	return m
 }
 
-// ForwardedValue 是否补 X-Forwarded-*，默认开启。
+// ForwardedValue 是否补 X-Forwarded-*，默认关闭。
 func (T *SiteProxy) ForwardedValue() bool {
-	return T == nil || !T.DisableForwarded
+	return T != nil && T.XForwardedEnable
 }
 
-// ErrorPageEnabled 失败时是否使用站点错误页，默认开启。
-func (T *SiteProxy) ErrorPageEnabled() bool {
-	return T == nil || !T.DisableErrorPage
+// DataTimeoutValue 读写空闲超时：0 取 5m，负数表示不限。
+func (T *SiteProxy) DataTimeoutValue() time.Duration {
+	if T != nil {
+		if T.DataTimeout < 0 {
+			return 0
+		}
+		if T.DataTimeout > 0 {
+			return millis(T.DataTimeout)
+		}
+	}
+	return 5 * time.Minute
+}
+
+// HalfCloseTimeoutValue 半关闭之后的静默收尾窗口。
+func (T *SiteProxy) HalfCloseTimeoutValue() time.Duration {
+	idle := T.DataTimeoutValue()
+	if T == nil {
+		return idle
+	}
+	if int64(idle) < T.HalfCloseTimeout && T.HalfCloseTimeout > 0 {
+		idle = millis(T.HalfCloseTimeout)
+	}
+	if idle <= 0 {
+		idle = 30 * time.Second
+	}
+	return idle
+}
+
+// DialTimeoutValue 拨号超时，0 时取 10s。
+func (T *SiteProxy) DialTimeoutValue() time.Duration {
+	if T != nil {
+		if T.DialTimeout < 0 {
+			return 0
+		}
+		if T.DialTimeout > 0 {
+			return millis(T.DialTimeout)
+		}
+	}
+	return 10 * time.Second
+}
+
+func (T *SiteProxy) KeepAliveValue() time.Duration {
+	if T != nil {
+		if T.KeepAlive < 0 {
+			return 0
+		}
+		if T.KeepAlive > 0 {
+			return millis(T.KeepAlive)
+		}
+	}
+	return 30 * time.Second
+}
+
+func (T *SiteProxy) FallbackDelayValue() time.Duration {
+	if T != nil && T.FallbackDelay > 0 {
+		return millis(T.FallbackDelay)
+	}
+	return 0
 }
 
 // proxyProtocols 是解析后的协议集合。
@@ -311,12 +375,12 @@ func (T *SiteProxy) protocolSet() (proxyProtocols, error) {
 //
 // 返回值可直接用于 vweb.ProxyTransport；同一份配置多次调用会得到互不共享
 // TLS 配置与缓冲区的独立实例，可安全替换旧实例。
-func (T *SiteProxy) ConfigProxyTransport() (vweb.ProxyTransport, error) {
+func (T *SiteProxy) ConfigProxyTransport() (http.RoundTripper, error) {
 	protos, err := T.protocolSet()
 	if err != nil {
 		return nil, err
 	}
-	if _, err := vweb.ParseHostMode(T.HostMode); err != nil {
+	if _, err := proxy.ParseHostMode(T.HostMode); err != nil {
 		return nil, fmt.Errorf("ConfigSiteProxy.HostMode(%s): %w", T.HostMode, err)
 	}
 
@@ -335,15 +399,15 @@ func (T *SiteProxy) ConfigProxyTransport() (vweb.ProxyTransport, error) {
 
 // newProxyDialer 按配置构造拨号器；未配置拨号相关字段时返回 nil，沿用 DefaultTransport。
 func newProxyDialer(conf *SiteProxy) (*net.Dialer, error) {
-	if conf.LocalAddr == "" && conf.Timeout <= 0 && conf.KeepAlive <= 0 && conf.FallbackDelay <= 0 {
+	if conf.LocalAddr == "" && conf.DialTimeout <= 0 && conf.KeepAlive <= 0 && conf.FallbackDelay <= 0 {
 		return nil, nil
 	}
 	d := &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
-	if conf.Timeout > 0 {
-		d.Timeout = millis(conf.Timeout)
+	if conf.DialTimeout > 0 {
+		d.Timeout = millis(conf.DialTimeout)
 	}
 	if conf.KeepAlive > 0 {
 		d.KeepAlive = millis(conf.KeepAlive)
@@ -461,6 +525,12 @@ type SiteHeader struct {
 type SiteDirectory struct {
 	Root    string   `yaml:"Root"`    // 主目录
 	Virtual []string `yaml:"Virtual"` // 虚目录
+	// FollowSymlinks 静态文件的符号链接处理策略：
+	//   false（默认）：拒绝符号链接——请求路径中任何组件是符号链接都返回 403
+	//     （nginx disable_symlinks on 语义，部署无需信任声明，零值安全）；
+	//   true：跟随符号链接，但由内核限制在根目录内（os.Root 实现），
+	//     指向根外的符号链接返回 403。
+	FollowSymlinks bool `yaml:"FollowSymlinks"`
 }
 
 // RootDir 根目录
@@ -563,6 +633,179 @@ type Site struct {
 	Session SiteSession `yaml:"Session"` // 会话
 }
 
+// SiteConnect 是 CONNECT 隧道网关配置（组级，来自 Sites.Public.Connect）。
+//
+// 客户端发来 "CONNECT host:port HTTP/1.1" 时，请求行里的 Host 是隧道目标，
+// 不是本站 vhost，所以无法按站点选路：本配置挂在公共层，统一控制是否接受，
+// 并用白名单限定可达目标（空白名单 = 全部拒绝，避免变成开放代理）。
+//
+// 隧道使用公共 Proxy 中 Connect.Proxy 指定名的条目拨号；该名字未在 Sites.Public.Proxy
+// 显式配置时加载期拒绝配置，运行期严格查找失败返回 502（不回落到默认出口）。
+//
+// 规则语法在配置加载/更新时校验（Validate）：任何非法规则都会导致整份配置被拒绝，
+// 不会在运行时静默失效（Deny 的 typo 会 fail-open，Allow 的 typo 会意外全拒）。
+type SiteConnect struct {
+	Status bool     `yaml:"Status"` // 是否接受客户端 CONNECT（默认关闭）
+	Proxy  string   `yaml:"Proxy"`  // 使用哪个公共 Proxy 条目，空=default（default 必须在 Sites.Public.Proxy 显式配置）
+	Allow  []string `yaml:"Allow"`  // 白名单：* 或 *.*（任意主机）、*:port（任意主机指定端口）、host、host:port、*.example.com、CIDR、IP；空=全部拒绝
+	Deny   []string `yaml:"Deny"`   // 黑名单，优先于 Allow
+}
+
+// AllowTarget 判断 host:port 是否允许建立隧道；未启用时一律拒绝。
+func (T *SiteConnect) AllowTarget(hostport string) bool {
+	if T == nil || !T.Status {
+		return false
+	}
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil || host == "" {
+		return false
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	full := net.JoinHostPort(host, port)
+
+	for _, rule := range T.Deny {
+		if connectRuleMatch(rule, host, port, full) {
+			return false
+		}
+	}
+	if len(T.Allow) == 0 {
+		return false // 空白名单 = 全部拒绝
+	}
+	for _, rule := range T.Allow {
+		if connectRuleMatch(rule, host, port, full) {
+			return true
+		}
+	}
+	return false
+}
+
+// connectRuleMatch 匹配单条 CONNECT 白/黑名单规则。
+//
+// 支持：* / *.*（任意主机）、*:port（任意主机指定端口）、CIDR（10.0.0.0/8）、
+// 通配子域（*.example.com）、host:port、裸 IP（含 IPv6）、裸主机名。
+func connectRuleMatch(rule, host, port, full string) bool {
+	rule = strings.ToLower(strings.TrimSpace(rule))
+	switch {
+	case rule == "":
+		return false
+	case rule == "*" || rule == "*.*": // 任意主机、任意端口
+		return true
+	case strings.Contains(rule, "/"): // CIDR
+		_, ipnet, err := net.ParseCIDR(rule)
+		if err != nil {
+			return false
+		}
+		ip := net.ParseIP(host)
+		return ip != nil && ipnet.Contains(ip)
+	case strings.HasPrefix(rule, "*."): // 通配子域，不含裸域名本身
+		suffix := rule[1:] // ".example.com"
+		return len(host) > len(suffix) && strings.HasSuffix(host, suffix)
+	case strings.Contains(rule, ":"): // host:port 或 IPv6 字面量
+		if strings.EqualFold(full, rule) {
+			return true
+		}
+		if h, p, err := net.SplitHostPort(rule); err == nil {
+			if h == "*" { // *:port：任意主机、指定端口
+				return p == port
+			}
+			return strings.EqualFold(h, host) && p == port
+		}
+		if ip := net.ParseIP(strings.Trim(rule, "[]")); ip != nil {
+			return ip.Equal(net.ParseIP(host))
+		}
+		return false
+	default:
+		if ip := net.ParseIP(rule); ip != nil {
+			return ip.Equal(net.ParseIP(host))
+		}
+		return strings.EqualFold(rule, host)
+	}
+}
+
+// Validate 校验 Allow/Deny 中每条规则的语法，返回第一条非法规则及原因。
+// 应在配置加载/更新时调用：非法规则导致配置被拒绝，而不是在运行时静默失效
+// （尤其 Deny 的 typo 会造成 fail-open，Allow 的 typo 会造成意外全拒）。
+func (T *SiteConnect) Validate() error {
+	if T == nil {
+		return nil
+	}
+	for _, list := range [2][]string{T.Allow, T.Deny} {
+		for _, rule := range list {
+			if err := validConnectRule(rule); err != nil {
+				return fmt.Errorf("SiteConnect 规则 %q 非法: %w", rule, err)
+			}
+		}
+	}
+	return nil
+}
+
+// validConnectRule 校验单条 CONNECT 规则的语法。
+//
+// 合法形式：* / *.*（任意主机）、*:port（任意主机指定端口）、*.example.com（通配子域）、
+// CIDR、host:port、裸 IP（含 IPv6）、裸主机名。
+func validConnectRule(rule string) error {
+	rule = strings.ToLower(strings.TrimSpace(rule))
+	switch {
+	case rule == "":
+		return errors.New("规则不能为空")
+	case rule == "*" || rule == "*.*":
+		return nil
+	case strings.Contains(rule, "/"): // CIDR
+		if _, _, err := net.ParseCIDR(rule); err != nil {
+			return fmt.Errorf("CIDR 无效: %v", err)
+		}
+	case strings.HasPrefix(rule, "*."): // 通配子域
+		if suffix := strings.TrimPrefix(rule[1:], "."); !validHostname(suffix) {
+			return fmt.Errorf("通配子域后缀无效: %q", rule[1:])
+		}
+	case strings.Contains(rule, ":"): // host:port 或 IPv6 字面量
+		if ip := net.ParseIP(strings.Trim(rule, "[]")); ip != nil {
+			return nil // IPv6 字面量
+		}
+		h, p, err := net.SplitHostPort(rule)
+		if err != nil {
+			return fmt.Errorf("host:port 无效: %v", err)
+		}
+		if h != "*" && net.ParseIP(h) == nil && !validHostname(h) {
+			return fmt.Errorf("host 无效: %q", h)
+		}
+		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("端口无效: %q", p)
+		}
+	default: // 裸 IP 或裸主机名
+		if net.ParseIP(rule) != nil {
+			return nil
+		}
+		if !validHostname(rule) {
+			return fmt.Errorf("host 无效: %q", rule)
+		}
+	}
+	return nil
+}
+
+// validHostname 校验主机名/域名字符串（调用前已小写）：点分标签，仅含字母数字与
+// 连字符，标签不以连字符开头或结尾。
+func validHostname(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // SitePublic 公共站点配置
 type SitePublic struct {
 	Header  map[string]SiteHeader   `yaml:"Header"`
@@ -571,6 +814,7 @@ type SitePublic struct {
 	Forward map[string]SiteForwards `yaml:"Forward"`
 	Proxy   map[string]SiteProxy    `yaml:"Proxy"`
 	Dynamic map[string]SiteDynamic  `yaml:"Dynamic"`
+	Connect SiteConnect             `yaml:"Connect"` // CONNECT 隧道网关（组级）
 }
 
 // ConfigSiteSession 将公共 Session 配置合并到 origin（公共为底，origin 非零字段覆盖）。
@@ -937,6 +1181,9 @@ func (T *Config) ParseFiles(file string) error {
 	}
 
 	// Config 内含 RWMutex，不能对 T 做整体赋值。
+	if err := next.Sites.Public.Connect.Validate(); err != nil {
+		return err
+	}
 	T.Servers = next.Servers
 	T.Sites = next.Sites
 	return nil
@@ -954,6 +1201,9 @@ func (T *Config) ParseReader(r io.Reader) error {
 
 	var tmp Config
 	if err := json.NewDecoder(r).Decode(&tmp); err != nil {
+		return fmt.Errorf("decode config reader: %w", err)
+	}
+	if err := tmp.Sites.Public.Connect.Validate(); err != nil {
 		return fmt.Errorf("decode config reader: %w", err)
 	}
 	// 整份替换，避免 Decode 进已有 map 时残留已删除的键。
@@ -984,6 +1234,9 @@ func (T *Config) parseFileLocked(file string) error {
 
 	var tmp Config
 	if err := decodeByExt(ext, f, &tmp); err != nil {
+		return fmt.Errorf("decode config file %q: %w", file, err)
+	}
+	if err := tmp.Sites.Public.Connect.Validate(); err != nil {
 		return fmt.Errorf("decode config file %q: %w", file, err)
 	}
 	T.Servers = tmp.Servers
@@ -1163,7 +1416,9 @@ func configHTTPClient(c *vweb.PluginHTTPClient, conf *SitePlugin) error {
 
 	c.Tr.DisableKeepAlives = conf.DisableKeepAlives
 	c.Tr.DisableCompression = conf.DisableCompression
-	c.Tr.MaxIdleConns = conf.IdeConn
+	if conf.IdeConn > 0 {
+		c.Tr.MaxIdleConns = conf.IdeConn
+	} // 防止连接池空闲 FD 无上限，长跑服务句柄压力上升
 	c.Tr.MaxIdleConnsPerHost = conf.MaxIdleConnsPerHost
 	c.Tr.MaxConnsPerHost = conf.MaxConnsPerHost
 	c.Tr.MaxResponseHeaderBytes = conf.MaxResponseHeaderBytes

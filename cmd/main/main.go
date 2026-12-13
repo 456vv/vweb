@@ -5,12 +5,12 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/456vv/vweb/v3/cmd/main/internal/base"
 	"github.com/456vv/vweb/v3/cmd/main/internal/dynamic"
 	"github.com/456vv/vweb/v3/server"
 	"github.com/456vv/vweb/v3/server/config"
@@ -156,18 +156,58 @@ func main() {
 		nlog.Printf("监视证书白名单出现错误：%v\n", err)
 	}
 
-	base.StartSigHandlers()
-	go func() {
-		<-base.Interrupted
-		nlog.Println("收到退出信号，正在优雅关闭...")
-		closeGroup()
+	// 信号处理：main 包自己持有信号通道，不再依赖 base.Interrupted。
+	//
+	// 放弃 base.Interrupted 的原因：它是“关闭型” channel（close 之后永远可读），
+	// 无法区分第一次与第二次信号——第二次 <-Interrupted 立即返回，使
+	// “再次收到信号强制结束”分支变成“优雅关闭刚结束就 os.Exit(1)”，
+	// 既让正常停机上报失败退出码，又跳过了 main 的 defer。
+	//
+	// 同时不再调用 base.StartSigHandlers()：它把 SIGQUIT/SIGHUP/SIGUSR1/SIGUSR2
+	// 也当作退出信号，会吞掉 kill -QUIT 的 goroutine dump（见 VW-22）。
+	// 未注册的 SIGHUP 恢复默认处置（立即终止），需要 reload 语义时另行设计。
+	//
+	// 缓冲 4：优雅关闭期间收到的信号排队而不是被 os/signal 丢弃，
+	// 保证任何时刻都有读者能取到“第二次信号”。
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, termSignals()...)
+	defer signal.Stop(sigCh)
 
-		<-base.Interrupted
-		nlog.Println("再次收到退出信号，强制结束")
+	// Group.Start 在 Group.Close 关闭内部 exit 通道后才返回，用独立 goroutine 承载。
+	startErr := make(chan error, 1)
+	go func() { startErr <- group.Start() }()
+
+	var first os.Signal
+	select {
+	case err = <-startErr:
+		// 启动失败必须非零退出，否则 systemd Restart=on-failure 不会重启。
+		nlog.Printf("启动失败：%s\n", err)
+		// 释放可能已绑定的端口与站点池；服务组已关闭时只会多打一行日志。
+		closeGroup()
 		os.Exit(1)
+	case first = <-sigCh:
+	}
+
+	nlog.Printf("收到退出信号 %v，正在优雅关闭...\n", first)
+
+	closed := make(chan struct{})
+	go func() {
+		closeGroup()
+		close(closed)
 	}()
 
-	if err := group.Start(); err != nil {
-		nlog.Printf("启动失败：%s\n", err)
+	select {
+	case <-closed:
+		// 等 Start 归位，让退出码只由 main 的返回决定，
+		// 避免 os.Exit 与 main return 之间的竞态。
+		if err := <-startErr; err != nil {
+			nlog.Printf("服务组退出：%v\n", err)
+		}
+		nlog.Println("优雅关闭完成")
+		// 正常路径不调用 os.Exit：main 返回 → 退出码 0 → defer 链完整执行。
+	case sig := <-sigCh:
+		// 强杀意味着优雅关闭未完成，非零退出是正确语义。
+		nlog.Printf("再次收到信号 %v，强制结束\n", sig)
+		os.Exit(1)
 	}
 }
