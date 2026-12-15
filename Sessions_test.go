@@ -89,8 +89,8 @@ func TestSessions_generateSessionID(t *testing.T) {
 		ss := &Sessions{Size: 64}
 		seen := make(map[string]struct{}, 100)
 		for i := 0; i < 100; i++ {
-			id := ss.generateSessionID()
-			if len(id) != ss.Size {
+			id, err := ss.generateSessionID()
+			if err != nil || len(id) != ss.Size {
 				t.Fatalf("长度 %d != %d", len(id), ss.Size)
 			}
 			if _, ok := seen[id]; ok {
@@ -101,7 +101,7 @@ func TestSessions_generateSessionID(t *testing.T) {
 	})
 	t.Run("Size=0 回退 64", func(t *testing.T) {
 		ss := &Sessions{}
-		if id := ss.generateSessionID(); len(id) != 64 {
+		if id, err := ss.generateSessionID(); err != nil || len(id) != 64 {
 			t.Fatalf("回退长度 64，实得 %d", len(id))
 		}
 	})

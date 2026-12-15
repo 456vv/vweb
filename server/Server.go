@@ -123,8 +123,8 @@ func (T *drainGate) reset() {
 
 // seal 关闸并置位 sealed：返回后 enter 恒为 nil，且已进入的 enter 全部登记完毕。
 func (T *drainGate) seal(sealed *atomic.Bool) {
-	sealed.Store(true)
 	T.gate.Lock()
+	sealed.Store(true)
 	T.gate.Unlock()
 }
 
@@ -643,7 +643,7 @@ type siteExtendInfo struct {
 	plugin       *plugin
 	dynamicCache *vmap.Map // 缓存动态文件对象
 	dynamicExt   map[string]struct{}
-	dynamicMu    sync.Mutex
+	dynamicMu    sync.RWMutex // 动态请求持读锁贯穿（GetHas→ServeHTTP），关闭路径持写锁
 }
 
 // snapshot 一次取出配置和转发表，避免两次加锁读到不一致的两份。
@@ -1070,71 +1070,97 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 		}
 
 		// 处理动态格式
-		var (
-			handlerDynamic    *vweb.ServerHandlerDynamic
-			cacheParseTimeout = seconds(conf.Dynamic.CacheParseTimeout)
-		)
 
-		// 缓存存在，从缓存读取
-		if inf, ok := dCache.GetHas(pagePath); ok {
-			handlerDynamic, _ = inf.(*vweb.ServerHandlerDynamic)
-			if handlerDynamic != nil {
-				if conf.Dynamic.Cache && !handlerDynamic.Closed() {
-					if cacheParseTimeout != 0 {
-						// 缓存过期调用函数
-						dCache.SetExpiredCall(pagePath, cacheParseTimeout, func(a any) {
-							if d, ok := a.(*vweb.ServerHandlerDynamic); ok {
-								d.Close()
+		cacheParseTimeout := seconds(conf.Dynamic.CacheParseTimeout)
+
+		// 动态请求全程持读锁（GetHas→ServeHTTP），关闭路径（closeDynamicCache /
+		// 淘汰分支的写锁）必须等本请求完成，消除"取 handler 后被 Close → 503/500"窗口。
+		// TTL 阈值续期——剩余 ≥ 半期不重登记，命中分配从 3 次降为 ~0。
+		func() {
+			se.dynamicMu.RLock()
+			defer se.dynamicMu.RUnlock()
+			// 在 route.go 已有在上下文中设置 site/router
+			ctx := r.Context()
+			ctx = context.WithValue(ctx, vweb.PluginContextKey, vweb.Pluginer(plugin))
+			ctx = context.WithValue(ctx, vweb.SiteContextKey, site)
+			for {
+				if inf, ok := dCache.GetHas(pagePath); ok {
+					h, _ := inf.(*vweb.ServerHandlerDynamic)
+					if h != nil {
+						if conf.Dynamic.Cache && !h.Closed() {
+							if cacheParseTimeout != 0 {
+								// 剩余 ≥ 半期不重登记（避免每命中 3 allocs/2.5µs）
+								if d, ok := dCache.TTL(pagePath); !ok || d <= cacheParseTimeout/2 {
+									// 缓存过期调用函数
+									dCache.SetExpiredCall(pagePath, cacheParseTimeout, func(a any) {
+										if d, ok := a.(*vweb.ServerHandlerDynamic); ok {
+											d.Close()
+										}
+									})
+								}
+							} else if _, ok := dCache.TTL(pagePath); ok {
+								// 缴存改为无期限（仅在仍有 TTL 登记时取消一次）
+								dCache.SetExpired(pagePath, 0)
 							}
-						})
-					} else {
-						// 缴存改为无期限
-						dCache.SetExpired(pagePath, 0)
+							h.ServeHTTP(rw, r.WithContext(ctx))
+							return
+						}
+						// 淘汰：升级写锁后再 Close，避免与在途请求（RLock 内 ServeHTTP）竞争。
+						// 升级窗口内 closeDynamicCache 可能插队（Reset+Close），
+						// 随后重建路径重新 Set，语义收敛，无 503。
+						se.dynamicMu.RUnlock()
+						func() {
+							defer se.dynamicMu.RLock() //  panic 安全重获读锁
+							se.dynamicUpgrade(func() {
+								dCache.Del(pagePath)
+								h.Close()
+							})
+						}()
 					}
-				} else {
-					dCache.Del(pagePath)
-					handlerDynamic.Close()
-					handlerDynamic = nil
 				}
-			}
-		}
-
-		if handlerDynamic == nil || handlerDynamic.Closed() {
-			handlerDynamic = &vweb.ServerHandlerDynamic{
-				RootPath: rootPath,
-				PagePath: pagePath,
-				Module:   T.Module,
-				Site:     site,
-				ErrorLog: T.ErrorLog,
-			}
-			if conf.Dynamic.Cache {
-				se.dynamicMu.Lock()
-				if !dCache.Has(pagePath) {
-					// 时效
-					dCache.Set(pagePath, handlerDynamic)
-					if cacheParseTimeout != 0 {
-						dCache.SetExpiredCall(pagePath, cacheParseTimeout, func(a any) {
-							if d, ok := a.(*vweb.ServerHandlerDynamic); ok {
-								d.Close()
+				// 缓存不存在或已关闭，重建
+				nh := &vweb.ServerHandlerDynamic{
+					RootPath: rootPath,
+					PagePath: pagePath,
+					Module:   T.Module,
+					Site:     site,
+					ErrorLog: T.ErrorLog,
+				}
+				if conf.Dynamic.Cache {
+					// 创建分支升级写锁，保证 Has+Set 原子（防并发 miss 覆盖泄漏）；
+					// 已被他人 Set 时关闭新建 handler，下一轮循环取已存条目。
+					se.dynamicMu.RUnlock()
+					setOK := false
+					func() {
+						defer se.dynamicMu.RLock() // panic 安全重获读锁
+						se.dynamicUpgrade(func() {
+							if !dCache.Has(pagePath) {
+								// 时效
+								dCache.Set(pagePath, nh)
+								if cacheParseTimeout != 0 {
+									dCache.SetExpiredCall(pagePath, cacheParseTimeout, func(a any) {
+										if d, ok := a.(*vweb.ServerHandlerDynamic); ok {
+											d.Close()
+										}
+									})
+								}
+								setOK = true
+								return
 							}
+							nh.Close()
 						})
+					}()
+					if setOK {
+						nh.ServeHTTP(rw, r.WithContext(ctx))
+						return
 					}
-				} else {
-					// 这个情况是存多线程下，已经存在缓存，关闭这个动态处理
-					defer handlerDynamic.Close()
+					continue // 已被他人 Set：下一轮 GetHas 必命中，循环收敛
 				}
-				se.dynamicMu.Unlock()
-			} else {
-				defer handlerDynamic.Close()
+				nh.ServeHTTP(rw, r.WithContext(ctx))
+				nh.Close() // Cache=false：请求结束后关闭（与现状语义一致）
+				return
 			}
-		}
-
-		// 在 route.go 已有在上下文中设置 site/router
-		ctx := r.Context()
-		ctx = context.WithValue(ctx, vweb.PluginContextKey, vweb.Pluginer(plugin))
-		ctx = context.WithValue(ctx, vweb.SiteContextKey, site)
-		r = r.WithContext(ctx)
-		handlerDynamic.ServeHTTP(rw, r)
+		}()
 	} else {
 		// 静态页面
 		if contentType == "" {
@@ -1157,12 +1183,36 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// dynamicUpgrade 在写锁下执行 fn。
+// 供动态分支在读锁临界区内升级锁使用；fn 内不应再获取 dynamicMu。
+// 淘汰/创建分支的 Has+Set 与 Del+Close 原子化。
+func (T *siteExtendInfo) dynamicUpgrade(fn func()) {
+	T.dynamicMu.Lock()
+	defer T.dynamicMu.Unlock()
+	fn()
+}
+
 // closeDynamicCache 先关闭缓存里的动态处理器
+// 写锁 TryLock + 超时——请求在 RLock 内执行模板时若同步触发配置更新
+// （自定义 Module 闭包捕获 Group 后调 UpdateConfig），等待写锁会构成锁环；
+// 超时放弃本轮关闭（旧条目由下轮热更新/缓存过期兜底），避免死锁与热更新挂起。
 func closeDynamicCache(se *siteExtendInfo) {
 	if se == nil {
 		return
 	}
-	se.dynamicMu.Lock()
+	const (
+		tryLockInterval = 10 * time.Millisecond
+		closeTimeout    = 5 * time.Second
+	)
+	deadline := time.Now().Add(closeTimeout)
+	for !se.dynamicMu.TryLock() {
+		if time.Now().After(deadline) {
+			log.Println("vweb: closeDynamicCache 等待在途动态请求超时，本轮放弃关闭（下轮热更新重试）")
+			return
+		}
+		time.Sleep(tryLockInterval)
+	}
+	defer se.dynamicMu.Unlock()
 	var handlers []*vweb.ServerHandlerDynamic
 	if se.dynamicCache != nil {
 		se.dynamicCache.Range(func(_, v any) bool {
@@ -1173,8 +1223,6 @@ func closeDynamicCache(se *siteExtendInfo) {
 		})
 		se.dynamicCache.Reset()
 	}
-	se.dynamicMu.Unlock()
-
 	for _, d := range handlers {
 		d.Close()
 	}

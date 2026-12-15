@@ -195,18 +195,18 @@ func (T *Sessions) deleteIfSame(id any, ms *manageSession) bool {
 
 // generateSessionID 生成会话标识符（crypto 随机 + 可选 Salt）。
 // Size<=0 时回退 64。
-func (T *Sessions) generateSessionID() string {
+func (T *Sessions) generateSessionID() (string, error) {
 	size := T.Size
 	if size <= 0 {
 		size = 64
 	}
 	rnd := make([]byte, size)
 	if err := GenerateRandomID(rnd); err != nil {
-		panic(err)
+		return "", err
 	}
 	// AddSalt 在 salt 为空时只做 encodeStd 映射，
 	// 返回长度恰好为 size，与有盐时保持一致。
-	return AddSalt(rnd, T.Salt)
+	return AddSalt(rnd, T.Salt), nil
 }
 
 // SessionID 从请求 Cookie 中读取会话标识。
@@ -385,7 +385,6 @@ func (T *Sessions) Session(rw http.ResponseWriter, req *http.Request) Sessioner 
 			}
 		}
 	}
-
 	// 2. 响应头里已有有效的同名 Set-Cookie（兼容原行为）
 	for _, c := range readSetCookies(wh) {
 		if c.Name != name {
@@ -419,8 +418,8 @@ func (T *Sessions) newRandomSession() *Session {
 	const maxRetry = 8
 	for i := 0; i < maxRetry; i++ {
 		T.mu.Lock()
-		id := T.generateSessionID()
-		if T.ss.Has(id) {
+		id, err := T.generateSessionID()
+		if err != nil || T.ss.Has(id) {
 			T.mu.Unlock()
 			time.Sleep(time.Millisecond)
 			continue
@@ -436,7 +435,11 @@ func (T *Sessions) newRandomSession() *Session {
 
 	// 重试耗尽：用纳秒时间戳 + 逐次追加保证唯一。
 	T.mu.Lock()
-	id := fmt.Sprintf("%s-%x", T.generateSessionID(), time.Now().UnixNano())
+	id, err := T.generateSessionID()
+	if err != nil {
+		id = "err"
+	}
+	id = fmt.Sprintf("%s-%x", id, time.Now().UnixNano())
 	for T.ss.Has(id) {
 		id += "-x"
 	}
