@@ -28,4 +28,5 @@ var (
 	ConnContextKey      = &contextKey{"web-conn"}     // 底层连接
 	PluginContextKey    = &contextKey{"web-plugin"}   // 插件管理器
 	URLParamsContextKey = &contextKey{"url-params"}   // 占位符路由解析结果的上下文键
+	ModuleContextKey    = &contextKey{"web-module"}   // 动态处理模块
 )

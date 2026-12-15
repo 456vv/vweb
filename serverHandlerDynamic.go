@@ -550,8 +550,8 @@ func (T *ServerHandlerDynamic) prepareDot(rw http.ResponseWriter, req *http.Requ
 	if site, ok := ctx.Value(SiteContextKey).(*Site); ok && site != nil {
 		dock.Site = site
 	}
+	ctx = context.WithValue(ctx, ModuleContextKey, T.Module)
 	dock.WithContext(ctx)
-
 	return dock
 }
 
