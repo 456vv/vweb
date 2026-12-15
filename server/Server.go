@@ -1174,10 +1174,9 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 		}
 
 		shs := &vweb.ServerHandlerStatic{
-			RootPath:       rootPath,
-			PagePath:       pagePath,
-			PageExpired:    ht.PageExpired,
-			FollowSymlinks: conf.Directory.FollowSymlinks,
+			RootPath:    rootPath,
+			PagePath:    pagePath,
+			PageExpired: ht.PageExpired,
 		}
 		shs.ServeHTTP(rw, r)
 	}

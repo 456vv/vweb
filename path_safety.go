@@ -19,10 +19,6 @@ var (
 	errPathTraversal   = errors.New("vweb: path traversal detected")
 	errSymlinkFailure  = errors.New("vweb: path symlink failure")
 
-	// errSymlinkRejected 静态文件拒绝模式（FollowSymlinks=false）下，
-	// 请求路径中检测到符号链接。
-	errSymlinkRejected = errors.New("vweb: symlink in path rejected")
-
 	// 文件级错误，供动态/静态处理器映射状态码。
 	errFileNotFound     = errors.New("vweb: file not found")
 	errPermissionDenied = errors.New("vweb: permission denied")

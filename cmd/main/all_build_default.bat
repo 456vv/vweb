@@ -1,5 +1,4 @@
 go mod tidy -compat=1.17
-go get -u
 
 set /p tags=CGO_ENABLED=0/go:build tags: || set "tags=yaegi_lib yaegi yaegi2 wazy template"
 set version=App/%date:~0,4%%date:~5,2%%date:~8,2%

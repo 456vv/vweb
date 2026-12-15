@@ -525,12 +525,6 @@ type SiteHeader struct {
 type SiteDirectory struct {
 	Root    string   `yaml:"Root"`    // 主目录
 	Virtual []string `yaml:"Virtual"` // 虚目录
-	// FollowSymlinks 静态文件的符号链接处理策略：
-	//   false（默认）：拒绝符号链接——请求路径中任何组件是符号链接都返回 403
-	//     （nginx disable_symlinks on 语义，部署无需信任声明，零值安全）；
-	//   true：跟随符号链接，但由内核限制在根目录内（os.Root 实现），
-	//     指向根外的符号链接返回 403。
-	FollowSymlinks bool `yaml:"FollowSymlinks"`
 }
 
 // RootDir 根目录
