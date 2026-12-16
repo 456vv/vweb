@@ -31,7 +31,7 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/crypto/acme"
+	"github.com/456vv/vweb/v3/acme"
 	"golang.org/x/net/idna"
 )
 

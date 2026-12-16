@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/acme"
-	"golang.org/x/crypto/acme/autocert/internal/acmetest"
+	"github.com/456vv/vweb/v3/acme"
+	"github.com/456vv/vweb/v3/acme/autocert/internal/acmetest"
 )
 
 func TestRenewalNext(t *testing.T) {
@@ -27,38 +27,70 @@ func TestRenewalNext(t *testing.T) {
 		// wait time
 		waitMin, waitMax time.Duration
 	}{
-		{"default renewal, 1h cert, valid",
-			0, now, time.Hour, 40 * time.Minute, 50 * time.Minute},
-		{"default renewal, 1h cert, should renew",
-			0, now.Add(-50 * time.Minute), time.Hour, 0, 0},
-		{"default renewal, 1h cert, expired",
-			0, now.Add(-400 * 24 * time.Hour), time.Hour, 0, 0},
-		{"default renewal, 6d cert, valid",
-			0, now, 6 * 24 * time.Hour, 4 * 24 * time.Hour, (4*24 + 1) * time.Hour},
-		{"default renewal, 6d cert, should renew",
-			0, now.Add(-5 * 24 * time.Hour), 6 * 24 * time.Hour, 0, 0},
-		{"default renewal, 6d cert, expired",
-			0, now.Add(-400 * 24 * time.Hour), 6 * 24 * time.Hour, 0, 0},
-		{"default renewal, 90d cert, valid",
-			0, now, 90 * 24 * time.Hour, 60 * 24 * time.Hour, (60*24 + 1) * time.Hour},
-		{"default renewal, 90d cert, should renew",
-			0, now.Add(-70 * 24 * time.Hour), 90 * 24 * time.Hour, 0, 0},
-		{"default renewal, 90d cert, expired",
-			0, now.Add(-400 * 24 * time.Hour), 90 * 24 * time.Hour, 0, 0},
-		{"default renewal, 398d cert, valid",
-			0, now, 398 * 24 * time.Hour, (368 * 24) * time.Hour, (368*24 + 1) * time.Hour},
-		{"default renewal, 398d cert, should renew",
-			0, now.Add(-378 * 24 * time.Hour), 398 * 24 * time.Hour, 0, 0},
-		{"default renewal, 398d cert, expired",
-			0, now.Add(-400 * 24 * time.Hour), 398 * 24 * time.Hour, 0, 0},
-		{"7d renewal, 90d cert, valid",
-			7 * 24 * time.Hour, now, 90 * 24 * time.Hour, 83 * 24 * time.Hour, (83*24 + 1) * time.Hour},
-		{"7d renewal, 90d cert, should not renew",
-			7 * 24 * time.Hour, now.Add(-70 * 24 * time.Hour), 90 * 24 * time.Hour, 13 * 24 * time.Hour, (13*24 + 1) * time.Hour},
-		{"7d renewal, 90d cert, should renew",
-			7 * 24 * time.Hour, now.Add(-85 * 24 * time.Hour), 90 * 24 * time.Hour, 0, 0},
-		{"7d renewal, 90d cert, expired",
-			7 * 24 * time.Hour, now.Add(-400 * 24 * time.Hour), 90 * 24 * time.Hour, 0, 0},
+		{
+			"default renewal, 1h cert, valid",
+			0, now, time.Hour, 40 * time.Minute, 50 * time.Minute,
+		},
+		{
+			"default renewal, 1h cert, should renew",
+			0, now.Add(-50 * time.Minute), time.Hour, 0, 0,
+		},
+		{
+			"default renewal, 1h cert, expired",
+			0, now.Add(-400 * 24 * time.Hour), time.Hour, 0, 0,
+		},
+		{
+			"default renewal, 6d cert, valid",
+			0, now, 6 * 24 * time.Hour, 4 * 24 * time.Hour, (4*24 + 1) * time.Hour,
+		},
+		{
+			"default renewal, 6d cert, should renew",
+			0, now.Add(-5 * 24 * time.Hour), 6 * 24 * time.Hour, 0, 0,
+		},
+		{
+			"default renewal, 6d cert, expired",
+			0, now.Add(-400 * 24 * time.Hour), 6 * 24 * time.Hour, 0, 0,
+		},
+		{
+			"default renewal, 90d cert, valid",
+			0, now, 90 * 24 * time.Hour, 60 * 24 * time.Hour, (60*24 + 1) * time.Hour,
+		},
+		{
+			"default renewal, 90d cert, should renew",
+			0, now.Add(-70 * 24 * time.Hour), 90 * 24 * time.Hour, 0, 0,
+		},
+		{
+			"default renewal, 90d cert, expired",
+			0, now.Add(-400 * 24 * time.Hour), 90 * 24 * time.Hour, 0, 0,
+		},
+		{
+			"default renewal, 398d cert, valid",
+			0, now, 398 * 24 * time.Hour, (368 * 24) * time.Hour, (368*24 + 1) * time.Hour,
+		},
+		{
+			"default renewal, 398d cert, should renew",
+			0, now.Add(-378 * 24 * time.Hour), 398 * 24 * time.Hour, 0, 0,
+		},
+		{
+			"default renewal, 398d cert, expired",
+			0, now.Add(-400 * 24 * time.Hour), 398 * 24 * time.Hour, 0, 0,
+		},
+		{
+			"7d renewal, 90d cert, valid",
+			7 * 24 * time.Hour, now, 90 * 24 * time.Hour, 83 * 24 * time.Hour, (83*24 + 1) * time.Hour,
+		},
+		{
+			"7d renewal, 90d cert, should not renew",
+			7 * 24 * time.Hour, now.Add(-70 * 24 * time.Hour), 90 * 24 * time.Hour, 13 * 24 * time.Hour, (13*24 + 1) * time.Hour,
+		},
+		{
+			"7d renewal, 90d cert, should renew",
+			7 * 24 * time.Hour, now.Add(-85 * 24 * time.Hour), 90 * 24 * time.Hour, 0, 0,
+		},
+		{
+			"7d renewal, 90d cert, expired",
+			7 * 24 * time.Hour, now.Add(-400 * 24 * time.Hour), 90 * 24 * time.Hour, 0, 0,
+		},
 	}
 
 	for _, test := range tt {
