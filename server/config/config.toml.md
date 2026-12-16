@@ -131,7 +131,7 @@ Proxy = "default"
 PublicName = "default"
 Addr = ""
 Scheme = "http"
-Protocols = ["http1", "http2"]
+Protocols = ["空 = http1+http2","http1", "http2", "h2c", "http3"]
 ProxyURL = ""
 LocalAddr = ""
 DialTimeout = 10000
@@ -152,7 +152,7 @@ MaxResponseHeaderBytes = 0
 ReadBufferSize = 0
 WriteBufferSize = 0
 ForceAttemptHTTP2 = true
-HostMode = "target"
+HostMode = "preserve|target，默认 target"
 XForwardedEnable = false
 ErrorPageEnabled = false
 MaxBodySize = 0

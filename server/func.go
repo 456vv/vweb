@@ -41,6 +41,7 @@ func derogatoryDomain(host string, f func(string) bool) {
 			return
 		}
 	}
+	f("*" + port)
 }
 
 // splitHostPort 安全拆分 host:port，兼容 IPv4/IPv6 字面量（含 [] 与 zone）。
