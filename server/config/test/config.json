@@ -235,24 +235,16 @@
 					".ank":"text/html"
 				}
 			},
-			"Log":{},
 			"ErrorPage":{},
 			"Session":{
 				"PublicName":"A",
 				"Name":"VID"
-			},
-			"Property":{
-				"ConnMaxNumber":100,
-				"ConnSpeed":1000,
-				"BuffSize":1000
 			}
 		},{
 			"Status":false,
 			"Name":"B",
             "Identity":"B",
 			"Host":["a.baidu.com", "b.baidu.com"],
-			"HostForwarding":{},
-			"PathForwarding":{},
 			"Directory":{},
 			"IndexFile":[],
 			"DynamicExt":[],
@@ -261,15 +253,9 @@
 				"Dynamic":{},
 				"MIME":{}
 			},
-			"Log":{},
 			"ErrorPage":{},
 			"Session":{
 				"PublicName":"A"
-			},
-			"Property":{
-				"ConnMaxNumber":100,
-				"ConnSpeed":1000,
-				"BuffSize":1000
 			}
 		}]
 	}

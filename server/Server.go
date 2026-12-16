@@ -491,9 +491,6 @@ func cloneConfigServer(cs *config.Server) *config.Server {
 		if len(cs.TLS.CipherSuites) > 0 {
 			tlsCopy.CipherSuites = append([]uint16(nil), cs.TLS.CipherSuites...)
 		}
-		if len(cs.TLS.SetSessionTicketKeys) > 0 {
-			tlsCopy.SetSessionTicketKeys = append([][32]byte(nil), cs.TLS.SetSessionTicketKeys...)
-		}
 		if len(cs.TLS.ClientCAs) > 0 {
 			tlsCopy.ClientCAs = append([]string(nil), cs.TLS.ClientCAs...)
 		}
@@ -525,10 +522,6 @@ func configTLSFile(c *tls.Config, conf *config.ServerTLS) error {
 	} else {
 		// 内部判断并使用默认的密码套件
 		c.CipherSuites = nil
-	}
-
-	if len(conf.SetSessionTicketKeys) > 0 {
-		c.SetSessionTicketKeys(conf.SetSessionTicketKeys)
 	}
 
 	// 错误聚合使用 strings.Builder 避免频繁字符串拼接

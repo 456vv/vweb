@@ -153,7 +153,7 @@ func (c *proxyClient) forward(rw http.ResponseWriter, r *http.Request, u *url.UR
 	out, err := proxy.NewRequest(r, u, proxy.Options{
 		HostMode:  c.conf.HostModeValue(),
 		Forwarded: c.conf.ForwardedValue(),
-		ReqHeader: c.conf.ReqHeader,
+		ReqHeader: c.conf.ProxyConnectHeader,
 	})
 	if err != nil {
 		c.writeError(rw, site, err.Error(), http.StatusBadGateway)
@@ -221,7 +221,7 @@ func (c *proxyClient) forwardUpgrade(rw http.ResponseWriter, r *http.Request, u 
 	out, err := proxy.NewRequest(r, u, proxy.Options{
 		HostMode:  c.conf.HostModeValue(),
 		Forwarded: c.conf.ForwardedValue(),
-		ReqHeader: c.conf.ReqHeader,
+		ReqHeader: c.conf.ProxyConnectHeader,
 	})
 	if err != nil {
 		writeRawStatus(bufrw, http.StatusBadGateway, "Bad Gateway")

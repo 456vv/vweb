@@ -117,8 +117,8 @@ func TestTunnelDialerViaHTTPProxy(t *testing.T) {
 	proxyAddr := startConnectProxy(t)
 
 	d, err := newTunnelDialer(&config.SiteProxy{
-		ProxyURL:  "http://" + proxyAddr,
-		ReqHeader: http.Header{"X-Tunnel-Token": []string{"t"}},
+		ProxyURL:           "http://" + proxyAddr,
+		ProxyConnectHeader: http.Header{"X-Tunnel-Token": []string{"t"}},
 	})
 	if err != nil {
 		t.Fatalf("newTunnelDialer: %v", err)

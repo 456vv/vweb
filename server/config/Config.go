@@ -227,11 +227,11 @@ type SiteProxy struct {
 	ForceAttemptHTTP2      bool           `yaml:"ForceAttemptHTTP2"`      // 自定义 TLS/Dial 时仍尝试 HTTP/2
 
 	// ---------- 转发策略 （tcp:// && CONNECT && http(s)://)----------
-	HostMode         string      `yaml:"HostMode"`           // preserve|target，默认 target
-	XForwardedEnable bool        `yaml:"XForwardedEnable"`   // 开启 X-Forwarded-* 补全
-	ErrorPageEnabled bool        `yaml:"ErrorPageEnabled"`   // 失败时默认不使用站点错误页
-	MaxBodySize      int64       `yaml:"MaxBodySize"`        // 请求体上限（字节），0=不限
-	ReqHeader        http.Header `yaml:"ProxyConnectHeader"` // 隧道经 HTTP 代理时 CONNECT 的附加标头
+	HostMode           string      `yaml:"HostMode"`           // preserve|target，默认 target
+	XForwardedEnable   bool        `yaml:"XForwardedEnable"`   // 开启 X-Forwarded-* 补全
+	ErrorPageEnabled   bool        `yaml:"ErrorPageEnabled"`   // 失败时默认不使用站点错误页
+	MaxBodySize        int64       `yaml:"MaxBodySize"`        // 请求体上限（字节），0=不限
+	ProxyConnectHeader http.Header `yaml:"ProxyConnectHeader"` // 隧道经 HTTP 代理时 CONNECT 的附加标头
 }
 
 // clone 深拷贝，避免多个站点共享 Protocols/TLS 等引用类型。
@@ -246,8 +246,8 @@ func (T *SiteProxy) clone() *SiteProxy {
 	if T.TLS != nil {
 		cp.TLS = T.TLS.clone()
 	}
-	if T.ReqHeader != nil {
-		cp.ReqHeader = T.ReqHeader.Clone()
+	if T.ProxyConnectHeader != nil {
+		cp.ProxyConnectHeader = T.ProxyConnectHeader.Clone()
 	}
 	return &cp
 }
@@ -987,8 +987,7 @@ type ServerTLS struct {
 	RootCAs                     []ServerTLSFile `yaml:"RootCAs"`                     // 服务端证书文件
 	NextProtos                  []string        `yaml:"NextProtos"`                  // http版本
 	CipherSuites                []uint16        `yaml:"CipherSuites"`                // 密码套件（仅影响 TLS 1.0–1.2；TLS 1.3 由运行时固定安全套件处理，不可配置）
-	SessionTicketsDisabled      bool            `yaml:"SessionTicketsDisabled"`      // 设置为 true 可禁用会话票证 (恢复) 支持。
-	SetSessionTicketKeys        [][32]byte      `yaml:"SetSessionTicketKeys"`        // 会话恢复票证
+	SessionTicketsDisabled      bool            `yaml:"SessionTicketsDisabled"`      // 设置为 true 可禁用会话票证 (恢复) 支持。设置为 false 时，会话票证 (恢复) 支持将被启用。
 	DynamicRecordSizingDisabled bool            `yaml:"DynamicRecordSizingDisabled"` // 禁用TLS动态记录自适应大小
 	MinVersion                  uint16          `yaml:"MinVersion"`                  // 最小SSL/TLS版本。如果为零，则SSLv3的被取为最小（现代 Go 实际最低为 TLS 1.0，推荐 TLS 1.2+）。
 	MaxVersion                  uint16          `yaml:"MaxVersion"`                  // 最大SSL/TLS版本。如果为零，则该包所支持的最高版本被使用。

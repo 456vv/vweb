@@ -93,8 +93,8 @@ func newTunnelDialer(conf *config.SiteProxy) (*tunnelDialer, error) {
 		}
 	}
 
-	if len(conf.ReqHeader) > 0 {
-		t.connectHdr = conf.ReqHeader.Clone()
+	if len(conf.ProxyConnectHeader) > 0 {
+		t.connectHdr = conf.ProxyConnectHeader.Clone()
 	}
 	return t, nil
 }
