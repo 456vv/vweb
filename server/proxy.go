@@ -135,7 +135,7 @@ func (T *Group) updateConnectProxy(pub map[string]config.SiteProxy) *proxySet {
 // 写响应失败或升级通道无法建立，由调用方记录。
 func (c *proxyClient) forward(rw http.ResponseWriter, r *http.Request, u *url.URL, site *config.Site) error {
 	// 固定上游模式：Addr 非空时覆盖目标主机。
-	if addr := strings.TrimSpace(c.conf.Addr); addr != "" {
+	if addr := strings.TrimSpace(c.conf.Host); addr != "" {
 		u.Host = addr
 	}
 	if s := strings.TrimSpace(c.conf.Scheme); s != "" {

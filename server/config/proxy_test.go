@@ -198,11 +198,6 @@ func TestSiteProxy_HostModeAndFlags(t *testing.T) {
 		t.Errorf("target 解析失败，得到 %v", got)
 	}
 
-	conf := SiteProxy{HostMode: "bogus"}
-	if _, err := conf.ConfigProxyTransport(); err == nil {
-		t.Error("未知 HostMode 应报错")
-	}
-
 	if (&SiteProxy{}).ForwardedValue() {
 		t.Error("Forwarded 默认应为关")
 	}

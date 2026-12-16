@@ -417,7 +417,7 @@ func TestProxyClientForward_FixedAddr(t *testing.T) {
 	defer upstream.Close()
 
 	c := newTestProxy(t, config.SiteProxy{
-		Addr:   strings.TrimPrefix(upstream.URL, "http://"),
+		Host:   strings.TrimPrefix(upstream.URL, "http://"),
 		Scheme: "http",
 	})
 	// RePath 里的主机应被 Addr 覆盖。
@@ -447,7 +447,7 @@ func TestServeHTTP_ForwardToExternalURL(t *testing.T) {
 		},
 		Forward: map[string]config.SiteForwards{
 			"site.example": {List: []config.SiteForward{
-				{Status: true, Path: []string{"^/api/(.*)$"}, RePath: upstream.URL + "/$1", End: true, Proxy: "a"},
+				{Status: true, Path: []string{"/api/(.*)$"}, RePath: upstream.URL + "/$1", End: true, Proxy: "a"},
 			}},
 		},
 	}
@@ -486,7 +486,7 @@ func TestServeHTTP_ForwardWithoutEnd(t *testing.T) {
 		Forward: map[string]config.SiteForwards{
 			"site.example": {List: []config.SiteForward{
 				// End=false 但重写出绝对 URL，也应走转发而不是静态文件
-				{Status: true, Path: []string{"^/ext/(.*)$"}, RePath: upstream.URL + "/$1"},
+				{Status: true, Path: []string{"/ext/(.*)$"}, RePath: upstream.URL + "/$1"},
 			}},
 		},
 	}

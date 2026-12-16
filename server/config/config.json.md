@@ -239,7 +239,8 @@
         "Proxy": {
           "backend": {
             "PublicName": "",
-            "Addr": "http://127.0.0.1:8080",
+            "Addr": "127.0.0.1:8080",
+            "Host": "www.xx.com:8080",
             "Scheme": "http",
             "Protocols": ["http1"],
             "ProxyURL": "",

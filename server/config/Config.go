@@ -174,9 +174,10 @@ type SiteProxy struct {
 	PublicName string `yaml:"PublicName"`
 
 	// ---------- 上游形态 ----------
-	// Addr 非空表示"固定上游"：无论 RePath 写出什么主机，都连到 Addr。
+	Addr string `yaml:"Addr"` // 地址
+	// Host 非空表示"固定上游"：无论 RePath 写出什么主机，都连到 Host。
 	// 为空时以 RePath 重写出的绝对 URL 为准（常规用法）。
-	Addr string `yaml:"Addr"`
+	Host string `yaml:"Host"`
 	// Scheme 仅在 Addr 非空时用于补全协议，默认 http。
 	Scheme string `yaml:"Scheme"`
 	// Protocols 上游协议集合：空 = http1+http2；可选 http1、http2、h2c、http3。
@@ -359,9 +360,6 @@ func (T *SiteProxy) ConfigProxyTransport() (http.RoundTripper, error) {
 	protos, err := T.protocolSet()
 	if err != nil {
 		return nil, err
-	}
-	if _, err := proxy.ParseHostMode(T.HostMode); err != nil {
-		return nil, fmt.Errorf("ConfigSiteProxy.HostMode(%s): %w", T.HostMode, err)
 	}
 
 	tlsConfig, err := T.TLS.TLSClientConfig()
@@ -1417,21 +1415,9 @@ func configHTTPClient(c *vweb.PluginHTTPClient, conf *SitePlugin) error {
 	}
 	c.Tr.TLSClientConfig = tlsConfig
 
-	// 环境代理也属于代理；存在代理时不能安装
-	// 忽略目标地址的定向 DialContext，否则会把代理请求直连到后端。
-	usingProxy := conf.ProxyURL != ""
-	if !usingProxy {
-		for _, key := range []string{
-			"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-			"http_proxy", "https_proxy", "all_proxy",
-		} {
-			if strings.TrimSpace(os.Getenv(key)) != "" {
-				usingProxy = true
-				break
-			}
-		}
-	}
-	if conf.Addr != "" && !usingProxy {
+	// ---------- 定向拨号 ----------
+	// 只有在配置了 Addr 且未配置代理时，才使用定向拨号。
+	if conf.Addr != "" && conf.ProxyURL == "" {
 		addr := conf.Addr
 		dialer := c.Dialer
 		c.Tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {

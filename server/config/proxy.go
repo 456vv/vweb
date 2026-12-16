@@ -1,9 +1,11 @@
 package config
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -157,6 +159,27 @@ func newHTTPTransport(conf *SiteProxy, protos proxyProtocols, tlsConfig *tls.Con
 		}
 	}
 	tr.Protocols = p
+
+	// ---------- 定向拨号 ----------
+	// 只有在配置了 Addr 且未配置代理时，才使用定向拨号。
+	if conf.Addr != "" && conf.ProxyURL == "" {
+		addr := conf.Addr
+		tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return d.DialContext(ctx, network, addr)
+		}
+		if tlsConfig != nil {
+			tlsDialer := &tls.Dialer{NetDialer: d, Config: tlsConfig}
+			tr.DialTLSContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return tlsDialer.DialContext(ctx, network, addr)
+			}
+		} else {
+			tr.DialTLSContext = nil
+		}
+	} else {
+		// 复用 Transport 时清掉旧的定向拨号，回到标准解析 + 代理逻辑。
+		tr.DialContext = nil
+		tr.DialTLSContext = nil
+	}
 
 	return tr, nil
 }
