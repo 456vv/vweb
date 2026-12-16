@@ -170,48 +170,6 @@ func TestSitePublic_ConfigSiteHeader_NoPollute(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// SitePublic.ConfigSiteForward
-// -----------------------------------------------------------------------------
-
-func TestSitePublic_ConfigSiteForward_AppendAndDeepCopy(t *testing.T) {
-	pubPath := []string{"/a", "/b"}
-	pub := &SitePublic{Forward: map[string]SiteForwards{
-		"pub": {List: []SiteForward{{Path: pubPath, RePath: "/x"}}},
-	}}
-	fs := pub.Forward["pub"]
-	fs.List[0].forwardWriter = &vweb.ForwardRewriter{}
-	pub.Forward["pub"] = fs
-
-	origin := SiteForwards{
-		PublicName: "pub",
-		List:       []SiteForward{{Path: []string{"/own"}, RePath: "/y"}},
-	}
-	if !pub.ConfigSiteForward(&origin, nil) {
-		t.Fatal("合并失败")
-	}
-
-	if len(origin.List) != 2 {
-		t.Fatalf("List 长度 = %d, want 2", len(origin.List))
-	}
-	if origin.List[0].RePath != "/y" || origin.List[1].RePath != "/x" {
-		t.Fatalf("追加顺序错误: %+v", origin.List)
-	}
-	if origin.List[0].forwardWriter != nil {
-		t.Fatal("forwardWriter 未在复制时清空")
-	}
-	origin.List[0].Path[0] = "/changed"
-	if pubPath[0] != "/a" {
-		t.Fatalf("公共 Path 被修改: %v", pubPath)
-	}
-
-	pubEmpty := &SitePublic{Forward: map[string]SiteForwards{"pub": {List: nil}}}
-	origin2 := SiteForwards{PublicName: "pub"}
-	if !pubEmpty.ConfigSiteForward(&origin2, nil) {
-		t.Fatal("引用存在但为空时应返回 true")
-	}
-}
-
-// -----------------------------------------------------------------------------
 // SitePublic.ConfigSiteDynamic
 // -----------------------------------------------------------------------------
 
@@ -769,33 +727,6 @@ func TestConfig_ParseFiles(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// SiteForward.Compile
-// -----------------------------------------------------------------------------
-
-func TestSiteForward_Compile(t *testing.T) {
-	fw := &SiteForward{
-		Path:   []string{`^/api/(?P<id>\d+)$`},
-		RePath: "/v1/$id",
-	}
-	r1, err := fw.Compile()
-	if err != nil {
-		t.Fatalf("Compile: %v", err)
-	}
-	r2, err := fw.Compile()
-	if err != nil {
-		t.Fatalf("Compile 第二次: %v", err)
-	}
-	if r1 != r2 {
-		t.Fatal("Compile 应返回缓存对象")
-	}
-
-	bad := &SiteForward{Path: []string{"["}}
-	if _, err := bad.Compile(); err == nil {
-		t.Fatal("无效正则应报错")
-	}
-}
-
-// -----------------------------------------------------------------------------
 // SiteDirectory.RootDir
 // -----------------------------------------------------------------------------
 
@@ -827,52 +758,6 @@ func TestSiteDirectory_RootDir(t *testing.T) {
 			t.Fatalf("got=%q want=/data", got)
 		}
 	})
-}
-
-func Test_SiteForward(t *testing.T) {
-	tests := []struct {
-		forward *SiteForward
-		upath   string
-		rpath   string
-		re      bool
-	}{
-		{
-			forward: &SiteForward{ExcludePath: []string{"/"}},
-			upath:   "/",
-			rpath:   "/",
-			re:      false,
-		}, {
-			forward: &SiteForward{ExcludePath: []string{"/a/index.html"}, Path: []string{"/a/index.html"}, RePath: "/b/index.html"},
-			upath:   "/a/index.html",
-			rpath:   "/a/index.html",
-			re:      false,
-		}, {
-			forward: &SiteForward{ExcludePath: []string{}, Path: []string{"/a/index.html"}, RePath: "/b/index.html"},
-			upath:   "/c/index.html",
-			rpath:   "/c/index.html",
-			re:      false,
-		}, {
-			forward: &SiteForward{ExcludePath: []string{}, Path: []string{"/a/index.html"}, RePath: "/b/index.html"},
-			upath:   "/a/index.html",
-			rpath:   "/b/index.html",
-			re:      true,
-		}, {
-			forward: &SiteForward{ExcludePath: []string{}, Path: []string{"/(\\w)/index.html"}, RePath: "/$1/b/index.html"},
-			upath:   "/a/index.html",
-			rpath:   "/a/b/index.html",
-			re:      true,
-		},
-	}
-	for index, test := range tests {
-		fr, err := test.forward.Compile()
-		if err != nil {
-			t.Fatal(err)
-		}
-		rpath, re := fr.Rewrite(test.upath)
-		if test.re != re || test.rpath != rpath {
-			t.Fatalf("error %d", index)
-		}
-	}
 }
 
 func Test_FileParse(t *testing.T) {

@@ -83,26 +83,6 @@ type SiteForward struct {
 	RedirectCode int      `yaml:"RedirectCode"` // 重定向状态码，默认不转向
 	End          bool     `yaml:"End"`          // 不进行二次匹配/转发
 	Proxy        string   `yaml:"Proxy"`        // 引用站点 Proxy 集合中的名字，空=default
-	// forwardWriter 为运行时状态，不属于持久化配置；合并公共配置时不应共享该指针。
-	forwardWriter *vweb.ForwardRewriter
-}
-
-func (T *SiteForward) Compile() (fw *vweb.ForwardRewriter, err error) {
-	if T == nil {
-		// 修改原因：避免空接收器解引用。
-		return nil, fmt.Errorf("vweb: SiteForward 不能为 nil")
-	}
-	if T.forwardWriter == nil {
-		forward := vweb.Forward{
-			Path:        T.Path,
-			ExcludePath: T.ExcludePath,
-			RePath:      T.RePath,
-		}
-		fw, err = forward.Compile()
-		T.forwardWriter = fw
-		return
-	}
-	return T.forwardWriter, nil
 }
 
 // SiteForwards 转发集合
@@ -872,8 +852,6 @@ func (T *SitePublic) ConfigSiteForward(origin *SiteForwards, handle HandleFunc) 
 	copied := make([]SiteForward, len(srcList))
 	for i := range srcList {
 		copied[i] = srcList[i]
-		// 运行时 rewriter 不应随配置合并共享
-		copied[i].forwardWriter = nil
 		// Path / ExcludePath 为切片，浅拷贝 header 后仍共享底层数组；
 		// 配置通常只读，若需完全隔离可再 copy。此处做防御性拷贝以提升并发安全。
 		if n := len(copied[i].Path); n > 0 {

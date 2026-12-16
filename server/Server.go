@@ -968,6 +968,7 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 	if !findStatic {
 
 		//** 转发URL
+		urlStr := r.URL.String()
 		urlPath := r.URL.Path
 		if len(forwards) != 0 {
 			var rules []compiledForward
@@ -980,7 +981,17 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 				if fc.rewriter == nil {
 					continue
 				}
-				rpath, rewried := fc.rewriter.Rewrite(urlPath)
+				var (
+					rpath   string
+					rewried bool
+				)
+				if fc.proxy != nil && fc.redirectCode == 0 {
+					// 是代理，不属于301或302转发
+					rpath, rewried = fc.rewriter.Rewrite(urlStr)
+				} else {
+					// 内部路径重写
+					rpath, rewried = fc.rewriter.Rewrite(urlPath)
+				}
 				if rewried {
 					if fc.redirectCode != 0 {
 						// 重定向,并退出

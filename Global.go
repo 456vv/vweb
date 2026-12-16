@@ -25,7 +25,7 @@ type Global struct {
 	*vmap.Map
 }
 
-// 实现说明：Global 通过内嵌 *vmap.Map 满足 Globaler 的大部分方法；
+// Reset 实现说明：Global 通过内嵌 *vmap.Map 满足 Globaler 的大部分方法；
 // 具体方法由 vmap 提供，此处无需再包装。
 func (T *Global) Reset() {
 	T.Map.ExpireAll()
