@@ -24,8 +24,8 @@ import (
 
 	"github.com/456vv/vmap/v2"
 	"github.com/456vv/vweb/v3"
+	"github.com/456vv/vweb/v3/acme/autocert"
 	"github.com/456vv/vweb/v3/server/config"
-	"golang.org/x/crypto/acme/autocert"
 )
 
 var Version = "Server/v3"

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"golang.org/x/crypto/acme/autocert"
+	"github.com/456vv/vweb/v3/acme/autocert"
 )
 
 // newDynamicHostPolicy 返回一个读取 policy 最新值的 autocert.HostPolicy。

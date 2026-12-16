@@ -1,8 +1,5 @@
 package vweb
 
-// defaultDataBufioSize 默认读写缓冲大小（32KB），用于减少系统调用次数。
-const defaultDataBufioSize int = 32 * 1024
-
 // encodeStd 用于生成会话 ID 等伪随机字符串时的可用字符集（Base64 风格变体）。
 const encodeStd = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._"
 

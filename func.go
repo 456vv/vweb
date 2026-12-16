@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/crypto/acme"
-	"golang.org/x/crypto/acme/autocert"
+	"github.com/456vv/vweb/v3/acme"
+	"github.com/456vv/vweb/v3/acme/autocert"
 )
 
 // certRenewAhead 是“剩余寿命少于该值时，向 autocert 询问新证书”的固定阈值。
