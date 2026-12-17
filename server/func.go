@@ -3,6 +3,7 @@ package server
 import (
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,42 +25,36 @@ import (
 //	  *.*.*.com:443
 //	  *.*.*.*:443
 func derogatoryDomain(host string, f func(string) bool) {
+	// 先全字匹配
 	if f(host) {
 		return
 	}
+	// 后通配符匹配
+	h, portStr, err := net.SplitHostPort(host)
+	if err != nil {
+		h, portStr = host, ""
+	}
+	var portSuffix string
+	if portStr != "" {
+		portSuffix = ":" + portStr
+	}
+	// 兼容 "[::1]"（无端口但带方括号）写法
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
 
-	h, port := splitHostPort(host)
-	if h == "" || net.ParseIP(h) != nil {
+	if h == "" {
 		return
 	}
 
 	labels := strings.Split(h, ".")
 	for i := range labels {
 		labels[i] = "*"
-		candidate := strings.Join(labels, ".") + port
+		candidate := strings.Join(labels, ".") + portSuffix
 		if f(candidate) {
-			return
+			break
 		}
 	}
-	f("*" + port)
-}
-
-// splitHostPort 安全拆分 host:port，兼容 IPv4/IPv6 字面量（含 [] 与 zone）。
-// 无端口时返回原始 host 与空 port；"[IPv6]" 无端口写法会去掉外层方括号。
-//
-// 示例：
-//
-//	splitHostPort("127.0.0.1:80") → ("127.0.0.1", ":80")
-//	splitHostPort("[::1]:443")    → ("::1", ":443")
-//	splitHostPort("example.com")  → ("example.com", "")
-func splitHostPort(hostport string) (host, port string) {
-	if h, p, err := net.SplitHostPort(hostport); err == nil {
-		return h, ":" + p
-	}
-	if n := len(hostport); n >= 2 && hostport[0] == '[' && hostport[n-1] == ']' {
-		return hostport[1 : n-1], ""
-	}
-	return hostport, ""
 }
 
 // strSliceContains 线性扫描切片是否包含目标字符串。
@@ -124,4 +119,26 @@ func isLocalPath(rel string) bool {
 
 	// 检查中间是否存在 ".." 组件（同时兼容 / 与系统分隔符）
 	return !slices.Contains(strings.FieldsFunc(rel, func(r rune) bool { return r == '/' || r == filepath.Separator }), "..")
+}
+
+// absoluteURL 还原入站请求的绝对 URL（日志、签名、Referer 校验、OAuth 回调比对）。
+//
+// 不要用于 CONNECT（r.Host 是隧道目标）和 "OPTIONS *"（Path 是 "*"）。
+// scheme 传 nil 时退化为"只认 TLS"。
+func absoluteURL(r *http.Request) *url.URL {
+	u := *r.URL // 浅拷贝：URL 的指针字段只读，共享无副作用；不要写回 r.URL
+	if u.Scheme == "" {
+		if r.TLS != nil {
+			u.Scheme = "https"
+		} else {
+			u.Scheme = "http"
+		}
+	}
+	if u.Host == "" {
+		u.Host = r.Host
+	}
+	if u.Path == "" && u.Opaque == "" {
+		u.Path = "/" // 否则 "http://host" 少斜杠，签名/回调比对会挂
+	}
+	return &u
 }

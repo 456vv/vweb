@@ -14,31 +14,6 @@ func Test_derogatoryDomain(t *testing.T) {
 	})
 }
 
-func TestSplitHostPort(t *testing.T) {
-	cases := []struct {
-		in, host, port string
-	}{
-		{"a.com:80", "a.com", ":80"},
-		{"[::1]:80", "::1", ":80"},
-		{"[::1]", "::1", ""},
-		{"a.com", "a.com", ""},
-	}
-	for _, c := range cases {
-		h, p := splitHostPort(c.in)
-		if h != c.host || p != c.port {
-			t.Errorf("splitHostPort(%q)=(%q,%q) 期望 (%q,%q)", c.in, h, p, c.host, c.port)
-		}
-	}
-}
-
-func TestDerogatoryDomain_IPShortCircuit(t *testing.T) {
-	var got []string
-	derogatoryDomain("1.2.3.4", func(h string) bool { got = append(got, h); return false })
-	if len(got) != 1 {
-		t.Fatalf("IP 应只全字匹配一次，得到 %v", got)
-	}
-}
-
 func TestSiteHeaderType(t *testing.T) {
 	h := http.Header{}
 	siteHeaderType(h, map[string]config.SiteHeaderType{

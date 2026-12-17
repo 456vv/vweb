@@ -153,9 +153,6 @@ func TestServeHTTP_ForwardTunnelTarget(t *testing.T) {
 		Identity:  "tunnel",
 		Host:      []string{"site.example"},
 		Directory: config.SiteDirectory{Root: t.TempDir()},
-		Proxy: map[string]config.SiteProxy{
-			"default": {Protocols: []string{"http1"}},
-		},
 		Forward: map[string]config.SiteForwards{
 			"site.example": {List: []config.SiteForward{
 				{Status: true, Path: []string{"^/tun$"}, RePath: "tcp://" + target, End: true},

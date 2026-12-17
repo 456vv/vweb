@@ -144,17 +144,15 @@ func derogatoryDomain(host string, f func(string) bool) {
 	if portStr != "" {
 		portSuffix = ":" + portStr
 	}
-	if h == "" {
-		return
-	}
 	// 兼容 "[::1]"（无端口但带方括号）写法
 	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
 		h = h[1 : len(h)-1]
 	}
-	// IP 字面量不存在域名级通配，直接结束
-	if net.ParseIP(h) != nil {
+
+	if h == "" {
 		return
 	}
+
 	labels := strings.Split(h, ".")
 	for i := range labels {
 		labels[i] = "*"

@@ -33,11 +33,12 @@ type manageSession struct {
 //	ss := &Sessions{Expired: 20 * time.Minute, Name: "VID", Size: 64}
 //	sess := ss.Session(w, r) // 自动读 Cookie 或新建并 Set-Cookie
 type Sessions struct {
-	Expired      time.Duration // 保存 session 时间长
-	Name         string        // Cookie 名
-	Size         int           // 会话 ID 长度
-	Salt         string        // 加盐
-	ss           vmap.Map      // map[id]*manageSession
+	Expired time.Duration // 保存 session 时间长
+	Name    string        // Cookie 名
+	Size    int           // 会话 ID 长度
+	Salt    string        // 加盐
+
+	ss           vmap.Map // map[id]*manageSession
 	mu           sync.RWMutex
 	lastSizeWarn atomic.Int64 // 限流警告时间戳
 }
@@ -404,7 +405,7 @@ func (T *Sessions) Session(rw http.ResponseWriter, req *http.Request) Sessioner 
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	}
-	if req != nil && (req.TLS != nil || strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https")) {
+	if req != nil && req.TLS != nil {
 		cookie.Secure = true
 	}
 	if s := cookie.String(); s != "" { // 名称非法时 String() 返回空串

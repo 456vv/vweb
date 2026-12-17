@@ -934,7 +934,6 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	//** 静态文件
 	var (
 		err        error
 		rootDir    = conf.Directory.RootDir
@@ -943,12 +942,75 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 		findStatic bool
 	)
 
+	//** 转发URL
+	urlStr := absoluteURL(r).String()
+	urlPath := r.URL.Path
+	if len(forwards) != 0 {
+		var rules []compiledForward
+		derogatoryDomain(r.Host, func(h string) (ok bool) {
+			rules, ok = forwards[h]
+			return
+		})
+		for i := range rules {
+			fc := &rules[i]
+			if fc.rewriter == nil {
+				continue
+			}
+			var (
+				rpath   string
+				rewried bool
+			)
+			if fc.redirectCode < 0 {
+				// 是代理，不属于301或302转发
+				rpath, rewried = fc.rewriter.Rewrite(urlStr)
+			} else {
+				// 内部路径重写
+				rpath, rewried = fc.rewriter.Rewrite(urlPath)
+			}
+			if rewried {
+				if fc.redirectCode > 0 {
+					// 重定向,并退出
+					http.Redirect(rw, r, rpath, fc.redirectCode)
+					return
+				}
+
+				urlPath = rpath
+				// tcp:// 是裸隧道目标，不能交给 forward（HTTP RoundTrip）。
+				if hostport, ok := proxyTunnelTarget(urlPath); ok {
+					if fc.proxy == nil {
+						httpError(rw, conf.Directory.Root, conf.ErrorPage, "server: 隧道规则未绑定可用的代理客户端", http.StatusBadGateway)
+						return
+					}
+					if ferr := fc.proxy.tunnel(rw, r, hostport, conf); ferr != nil {
+						T.errorf("server: 隧道 %s 失败：%v\n", urlPath, ferr)
+					}
+					return
+				}
+				if u, ok := proxyRouteTarget(urlPath, r.URL.RawQuery); ok {
+					if fc.proxy == nil {
+						httpError(rw, conf.Directory.Root, conf.ErrorPage, "server: 转发规则未绑定可用的代理客户端", http.StatusBadGateway)
+						return
+					}
+					if ferr := fc.proxy.forward(rw, r, u, conf); ferr != nil {
+						T.errorf("server: 转发 %s 失败：%v\n", urlPath, ferr)
+					}
+					return
+				}
+
+				if fc.end {
+					break
+				}
+			}
+		}
+	}
+
+	//** 静态文件
 	// 直接读取缓存文件
 	if conf.Dynamic.Cache && conf.Dynamic.CacheStaticFileDir != "" {
-		uPath := r.URL.Path
+		uPath := urlPath
 		cDir := conf.Dynamic.CacheStaticFileDir
 		if !filepath.IsAbs(cDir) {
-			uPath = path.Join("/", cDir, r.URL.Path)
+			uPath = path.Join("/", cDir, uPath)
 			cDir = rootDir(uPath)
 		}
 		if fInfo, pPath, err := vweb.PagePath(cDir, uPath, conf.IndexFile); err == nil {
@@ -966,69 +1028,6 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 
 	// 表示【不】存在静态文件
 	if !findStatic {
-
-		//** 转发URL
-		urlStr := r.URL.String()
-		urlPath := r.URL.Path
-		if len(forwards) != 0 {
-			var rules []compiledForward
-			derogatoryDomain(r.Host, func(h string) (ok bool) {
-				rules, ok = forwards[h]
-				return
-			})
-			for i := range rules {
-				fc := &rules[i]
-				if fc.rewriter == nil {
-					continue
-				}
-				var (
-					rpath   string
-					rewried bool
-				)
-				if fc.proxy != nil && fc.redirectCode == 0 {
-					// 是代理，不属于301或302转发
-					rpath, rewried = fc.rewriter.Rewrite(urlStr)
-				} else {
-					// 内部路径重写
-					rpath, rewried = fc.rewriter.Rewrite(urlPath)
-				}
-				if rewried {
-					if fc.redirectCode != 0 {
-						// 重定向,并退出
-						http.Redirect(rw, r, rpath, fc.redirectCode)
-						return
-					}
-
-					urlPath = rpath
-					// tcp:// 是裸隧道目标，不能交给 forward（HTTP RoundTrip）。
-					if hostport, ok := proxyTunnelTarget(urlPath); ok {
-						if fc.proxy == nil {
-							httpError(rw, conf.Directory.Root, conf.ErrorPage, "server: 隧道规则未绑定可用的代理客户端", http.StatusBadGateway)
-							return
-						}
-						if ferr := fc.proxy.tunnel(rw, r, hostport, conf); ferr != nil {
-							T.errorf("server: 隧道 %s 失败：%v\n", urlPath, ferr)
-						}
-						return
-					}
-					if u, ok := proxyRouteTarget(urlPath, r.URL.RawQuery); ok {
-						if fc.proxy == nil {
-							httpError(rw, conf.Directory.Root, conf.ErrorPage, "server: 转发规则未绑定可用的代理客户端", http.StatusBadGateway)
-							return
-						}
-						if ferr := fc.proxy.forward(rw, r, u, conf); ferr != nil {
-							T.errorf("server: 转发 %s 失败：%v\n", urlPath, ferr)
-						}
-						return
-					}
-
-					if fc.end {
-						break
-					}
-				}
-			}
-		}
-
 		//** 文件存在
 		rootPath = rootDir(urlPath)
 		if _, pagePath, err = vweb.PagePath(rootPath, urlPath, conf.IndexFile); err != nil {
@@ -1428,9 +1427,10 @@ func (T *Group) updateSitePoolAdd(cSite config.Site) {
 		}
 		ss.Size = cSite.Session.Size
 		if ss.Size <= 0 {
-			ss.Size = 64 // 与 vweb.SitePool.NewSite 的默认值一致
+			ss.Size = 64
 		}
 		ss.Salt = cSite.Session.Salt
+		// Clone 一份，避免与热重载共享底层数组。
 	})
 
 	se := getSiteExtend(site)
@@ -1948,6 +1948,7 @@ func (T *Group) updateConfigLocked(conf *config.Config) error {
 			return fmt.Errorf("server: Sites.Public.Connect.Proxy %q 未在 Sites.Public.Proxy 中显式配置（CONNECT 网关不使用隐式默认出口），已拒绝更新", name)
 		}
 	}
+
 	T.config = conf
 	if !T.run.Load() {
 		return nil

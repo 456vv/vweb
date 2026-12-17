@@ -109,7 +109,13 @@ func (T *pluginHTTP) fillCompleteURL(r *http.Request) {
 		r.URL.Host = r.Host
 	}
 	if r.URL.Scheme == "" {
-		r.URL.Scheme = T.scheme
+		if T.scheme != "" {
+			r.URL.Scheme = T.scheme
+		} else if r.TLS != nil {
+			r.URL.Scheme = "https"
+		} else {
+			r.URL.Scheme = "http"
+		}
 	}
 }
 
