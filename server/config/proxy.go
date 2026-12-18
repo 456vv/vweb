@@ -108,9 +108,6 @@ func newHTTPTransport(conf *SiteProxy, protos proxyProtocols, tlsConfig *tls.Con
 	if err != nil {
 		return nil, err
 	}
-	if d != nil {
-		tr.DialContext = d.DialContext
-	}
 
 	// ---------- 连接与超时 ----------
 	// 0 表示沿用 DefaultTransport 的默认值，而不是"永不超时"。
@@ -177,8 +174,16 @@ func newHTTPTransport(conf *SiteProxy, protos proxyProtocols, tlsConfig *tls.Con
 		}
 	} else {
 		// 复用 Transport 时清掉旧的定向拨号，回到标准解析 + 代理逻辑。
-		tr.DialContext = nil
+		tr.DialContext = d.DialContext
 		tr.DialTLSContext = nil
+		if tlsConfig != nil {
+			tlsDialer := &tls.Dialer{NetDialer: d, Config: tlsConfig}
+			tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return tlsDialer.DialContext(ctx, network, addr)
+			}
+		} else {
+			tr.DialTLSContext = nil
+		}
 	}
 
 	return tr, nil

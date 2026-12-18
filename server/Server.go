@@ -779,7 +779,7 @@ func (T *Group) errorf(format string, args ...any) {
 	if T == nil || T.ErrorLog == nil {
 		return
 	}
-	T.ErrorLog.Printf(format, args...)
+	T.ErrorLog.Output(2, fmt.Sprintf(format, args...))
 }
 
 func (T *Group) SetServer(laddr string, srv *Server) error {
@@ -1347,7 +1347,7 @@ func (T *Group) compileForwards(cSite *config.Site, ps *proxySet) map[string][]c
 			}
 			// RedirectCode 原样传给 http.Redirect。小于 100 或大于 999 时
 			// WriteHeader 会 panic；200 等非 3xx 值不会真正跳转。只接受 300–399。
-			if fc.RedirectCode != 0 && (fc.RedirectCode < 300 || fc.RedirectCode > 399) {
+			if fc.RedirectCode > 0 && (fc.RedirectCode < 300 || fc.RedirectCode > 399) {
 				T.errorf("server: host(%s) 转发规则 RedirectCode=%d 无效，仅支持 300-399，已忽略该规则\n", host, fc.RedirectCode)
 				continue
 			}

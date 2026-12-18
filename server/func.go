@@ -52,9 +52,10 @@ func derogatoryDomain(host string, f func(string) bool) {
 		labels[i] = "*"
 		candidate := strings.Join(labels, ".") + portSuffix
 		if f(candidate) {
-			break
+			return
 		}
 	}
+	f("*" + portSuffix)
 }
 
 // strSliceContains 线性扫描切片是否包含目标字符串。

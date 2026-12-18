@@ -377,9 +377,6 @@ func (T *SiteProxy) ConfigProxyTransport() (http.RoundTripper, error) {
 
 // newProxyDialer 按配置构造拨号器；未配置拨号相关字段时返回 nil，沿用 DefaultTransport。
 func newProxyDialer(conf *SiteProxy) (*net.Dialer, error) {
-	if conf.LocalAddr == "" && conf.DialTimeout <= 0 && conf.KeepAlive <= 0 && conf.FallbackDelay <= 0 {
-		return nil, nil
-	}
 	d := &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
