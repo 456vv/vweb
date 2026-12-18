@@ -621,6 +621,7 @@ func loadCertPool(pool *x509.CertPool, paths []string) (added int, errs []string
 
 // compiledForward 是加载期编译好的转发规则。
 type compiledForward struct {
+	isURL        bool
 	rewriter     *vweb.ForwardRewriter
 	redirectCode int
 	end          bool
@@ -960,7 +961,8 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 				rpath   string
 				rewried bool
 			)
-			if fc.redirectCode < 0 {
+			// 这个fc.isURL 为什么为true,如果用户设置了fc.redirectCode<0。则传入全量地址
+			if fc.isURL {
 				// 是代理，不属于301或302转发
 				rpath, rewried = fc.rewriter.Rewrite(urlStr)
 			} else {
@@ -1364,16 +1366,21 @@ func (T *Group) compileForwards(cSite *config.Site, ps *proxySet) map[string][]c
 			if ps != nil {
 				pc = ps.resolve(fc.Proxy)
 			}
+
 			if isHTTPTarget(fc.RePath) && pc == nil {
+				// 这里暂时是死代码，pc 不会为空。如果fc.Proxy为空，ps.resolve 会返回一个空配置的代理。
 				T.errorf("server: host(%s) 转发规则 RePath=%q 是 http(s) 协议，指定名称的代理客户端不存在，该规则将无法转发\n", host, fc.RePath)
 			}
 
 			// tcp:// 规则需要客户端启用 Tunnel，否则运行期无法拨号。
 			if isTunnelScheme(fc.RePath) && (pc == nil || pc.tun == nil) {
+				// 这里暂时是死代码，pc 和pc.tum 不会为空。如果fc.Proxy为空，ps.resolve 会返回一个空配置的代理。
 				T.errorf("server: host(%s) 转发规则 RePath=%q 是 tcp:// 隧道，指定名称的代理客户端不存在，该规则将无法转发\n", host, fc.RePath)
 			}
 
 			rules = append(rules, compiledForward{
+				// 暂时没有好方法来判断fw.Path是不是需要全量地址，所以先用转发状态码小于0来显示设置。如果你的好方法，可以告诉我
+				isURL:        fc.RedirectCode < 0,
 				rewriter:     rewriter,
 				redirectCode: fc.RedirectCode,
 				end:          fc.End,
