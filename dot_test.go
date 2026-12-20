@@ -124,7 +124,7 @@ func TestDot_SaveStatic_WritesFile(t *testing.T) {
 	if _, err := io.WriteString(w, "hello"); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Close(); err != nil {
+	if err := w.Save(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := w.Write([]byte("x")); err == nil {
@@ -133,6 +133,48 @@ func TestDot_SaveStatic_WritesFile(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(tmp, "sub", "a.txt"))
 	if err != nil || string(got) != "hello" {
 		t.Fatalf("内容=%q err=%v", got, err)
+	}
+}
+
+// TestDot_SaveStatic_DirPath 无扩展名、以分隔符结尾的路径按目录处理，自动补 index.html。
+func TestDot_SaveStatic_DirPath(t *testing.T) {
+	tmp := t.TempDir()
+	d, _ := newDotForTest(nil)
+	d.Site = &Site{RootDir: func(string) string { return tmp }}
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"dir/", filepath.Join(tmp, "dir", "index.html")},
+		{"dir2", filepath.Join(tmp, "dir2", "index.html")},
+		{"a/b", filepath.Join(tmp, "a", "b", "index.html")},
+		{"a.b/c", filepath.Join(tmp, "a.b", "c", "index.html")},
+		{"a.html/", filepath.Join(tmp, "a.html", "index.html")},
+		{".hidden/", filepath.Join(tmp, ".hidden", "index.html")},
+		{"v1.2/", filepath.Join(tmp, "v1.2", "index.html")},
+		{"a.txt", filepath.Join(tmp, "a.txt")},
+		{"lib.v2", filepath.Join(tmp, "lib.v2")},
+	}
+	for _, c := range cases {
+		w, err := d.SaveStatic(c.in)
+		if err != nil {
+			t.Errorf("SaveStatic(%q) err=%v", c.in, err)
+			continue
+		}
+		if _, err := io.WriteString(w, "x"); err != nil {
+			w.Abort()
+			t.Errorf("SaveStatic(%q) write err=%v", c.in, err)
+			continue
+		}
+		if err := w.Save(); err != nil {
+			t.Errorf("SaveStatic(%q) close err=%v", c.in, err)
+			continue
+		}
+		got, err := os.ReadFile(c.want)
+		if err != nil || string(got) != "x" {
+			t.Errorf("SaveStatic(%q) 应写到 %s，读到 %q err=%v", c.in, c.want, got, err)
+		}
 	}
 }
 

@@ -22,6 +22,7 @@ var (
 	// 文件级错误，供动态/静态处理器映射状态码。
 	errFileNotFound     = errors.New("vweb: file not found")
 	errPermissionDenied = errors.New("vweb: permission denied")
+	errStaticPathEmpty  = errors.New("vweb: static path is empty")
 )
 
 // evalPathWithinRoot 返回 targetAbs 解析符号链接后的真实路径，并保证其位于 rootAbs 下。

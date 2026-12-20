@@ -542,7 +542,7 @@ go func() {
 ## 安全与并发说明
 
 - **路径安全**：动态页 `resolvePagePath` / `resolveVirtualPath` 会规范化 `..`、拒绝绝对路径与 UNC、`filepath.IsLocal` 校验、`evalPathWithinRoot` 解析符号链接后再次校验，防止穿越站点根目录；静态页由受限根句柄保证（见「静态文件服务」），零值默认拒绝符号链接。
-- **临时文件**：`SaveStatic` 使用 `CreateTemp` + 同目录 `Rename` 原子提交；写入失败不发布半成品。
+- **临时文件**：`SaveStatic` 使用 `CreateTemp` + 同目录 `Rename` 原子提交；写入失败不发布半成品。以 `/` 结尾或最后一段无扩展名的路径按目录处理，自动补 `index.html`（如 `blog/` → `blog/index.html`）；边写响应边落盘发现内容不完整时用 `.Abort` 丢弃临时文件、不发布。
 - **会话 ID**：`crypto/rand` 生成；ID 空间耗尽时不再回退到时间种子，而是打时间戳 + 限流告警。
 - **反射解包**：`builtin.InDirect` 限制 64 层，防止自引用 `interface` 栈溢出。
 - **容器转换**：`autoConvert` 限制递归 256 层，数字转换做位宽 / 溢出检查。

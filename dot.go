@@ -53,7 +53,7 @@ type Doter interface {
 	Cookie() Cookier                                       // 用户的Cookie
 	Swap() *vmap.Map                                       // 信息交换
 	Defer(call any, args ...any) error                     // 退回调用
-	SaveStatic(path string) (wr io.WriteCloser, err error) // 保存为静态文件
+	SaveStatic(path string) (wr StaticStorager, err error) // 保存为静态文件（无扩展名或以 / 结尾的目录路径自动补 index.html）
 	DotContexter                                           // 上下文
 }
 
@@ -66,6 +66,12 @@ type Dot struct {
 	exchange *vmap.Map       // 缓存映射
 	ec       ExitCall        // 退回调用函数
 	ctx      context.Context // 上下文
+}
+
+type StaticStorager interface {
+	Write(p []byte) (n int, err error)
+	Save() error
+	Abort() error
 }
 
 // RootDir 网站的根目录
@@ -215,63 +221,70 @@ func (T *Dot) WithContext(ctx context.Context) {
 	T.ctx = ctx
 }
 
-// SaveStatic 保存为静态文件
-func (T *Dot) SaveStatic(path string) (wr io.WriteCloser, err error) {
-	// 1. 业务语义：空的保存路径无意义
-	if path == "" {
-		return nil, errors.New("static path is empty")
+// defaultIndexFile 目录路径默认的首页文件名，与 ServerHandlerStatic 的默认页一致。
+const defaultIndexFile = "index.html"
+
+// staticPathIsDir 判断 SaveStatic 的入参是否按目录处理：
+// 原始路径以分隔符结尾，或最后一段没有扩展名（如 "a/b"、"a/b/"、"a/b."）。
+// 目录名本身含点时须以 "/" 结尾传入（"v1.2/"），否则会被当成文件 "v1.2"。
+func staticPathIsDir(raw, clean string) bool {
+	if strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, string(filepath.Separator)) {
+		return true
 	}
-	// 转换 URL 风格分隔符为系统分隔符，并规范化
+	switch filepath.Ext(filepath.Base(clean)) {
+	case "", ".":
+		return true
+	default:
+		return false
+	}
+}
+
+// SaveStatic 保存为静态文件
+//
+//	path string 相对站点根的保存路径。以分隔符结尾或没有扩展名的按目录处理，
+//	            自动补默认首页名 index.html（"blog"、"blog/" → "blog/index.html"）；
+//	            其余按文件处理（"a.txt" → "a.txt"）；目录名含点时以 "/" 结尾传入（"v1.2/"）。
+func (T *Dot) SaveStatic(path string) (StaticStorager, error) {
+	// 1) 规范化 + 词法校验：空串/相对点、绝对路径、盘符、UNC、".." 一次收敛
 	cleanPath := filepath.Clean(filepath.FromSlash(path))
 	if cleanPath == "." {
-		return nil, errors.New("static path is empty")
+		return nil, errStaticPathEmpty
 	}
-	// 2. 复用 isLocalPath：拒绝绝对路径、盘符、UNC、含 ".." 的路径
 	if !isLocalPath(cleanPath) {
-		return nil, errors.New("static path escapes root")
+		return nil, errPathEscapesRoot
 	}
 
-	rootDir := T.RootDir(".")
-	staticPath := filepath.Join(rootDir, cleanPath)
+	// 2) 目录路径自动补默认首页文件名（"a/b"、"a/b/" → "a/b/index.html"）
+	if staticPathIsDir(path, cleanPath) {
+		cleanPath = filepath.Join(cleanPath, defaultIndexFile)
+	}
 
-	// 3. 纵深防御：校验最终绝对路径确实在 rootDir 之下
-	//    （即使 isLocalPath 已通过，filepath.Join 也可能因为 rootDir 自身
-	//     含 ".." 或相对路径而被清理到意外位置，这里再兜一次）
-	rootAbs, err := filepath.Abs(rootDir)
+	// 3) 先 Abs 根目录再 Join：isLocalPath 已保证 cleanPath 不能越出根，
+	//    不再需要第二次 Abs + Rel 复核
+	rootAbs, err := filepath.Abs(T.RootDir(cleanPath))
 	if err != nil {
 		return nil, err
 	}
-	staticAbs, err := filepath.Abs(staticPath)
+
+	// 4) 解析符号链接后的真实目标（内部自带 Rel 越界校验），保留真实错误
+	realStaticAbs, err := evalPathWithinRoot(rootAbs, filepath.Join(rootAbs, cleanPath))
 	if err != nil {
 		return nil, err
 	}
-	rel, err := filepath.Rel(rootAbs, staticAbs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return nil, errors.New("static path escapes root")
-	}
 
-	// 父目录可能是 symlink，直接 MkdirAll/CreateTemp 会写到 root 外。
-	// 先解析真实目标路径并校验仍在 root 下，再创建目录。
-	realStaticAbs, err := evalPathWithinRoot(rootAbs, staticAbs)
-	if err != nil {
-		return nil, errors.New("static path escapes root")
-	}
+	// 5) 不存在创建目录
 	staticDir := filepath.Dir(realStaticAbs)
-
-	// 不存在创建目录
 	if err := os.MkdirAll(staticDir, 0o755); err != nil {
 		return nil, err
 	}
-
-	storage := &staticFileStorage{
+	return &staticStorage{
 		name:      filepath.Base(realStaticAbs),
 		staticDir: staticDir,
-	}
-	return storage, nil
+	}, nil
 }
 
-// staticFileStorage 类型定义。
-type staticFileStorage struct {
+// staticStorage 类型定义。
+type staticStorage struct {
 	name      string
 	staticDir string
 	file      *os.File
@@ -279,7 +292,7 @@ type staticFileStorage struct {
 	writeErr  error // 记录写入失败，禁止发布半成品
 }
 
-func (t *staticFileStorage) Write(p []byte) (n int, err error) {
+func (t *staticStorage) Write(p []byte) (n int, err error) {
 	if t.closed {
 		return 0, errors.New("static file has closed")
 	}
@@ -299,34 +312,39 @@ func (t *staticFileStorage) Write(p []byte) (n int, err error) {
 	return n, err
 }
 
-func (t *staticFileStorage) Close() error {
+func (t *staticStorage) Save() error {
 	if t.closed {
 		return nil
 	}
 	t.closed = true
-
-	// 保持原语义：没有 Write 时不创建文件。
 	if t.file == nil {
 		return nil
 	}
-
 	tempPath := t.file.Name()
 	closeErr := t.file.Close()
-	if closeErr != nil || t.writeErr != nil {
+	if err := errors.Join(t.writeErr, closeErr); err != nil {
 		os.Remove(tempPath)
-		if closeErr != nil && t.writeErr != nil {
-			return errors.Join(closeErr, t.writeErr)
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		return t.writeErr
+		return err
 	}
-	// CreateTemp 以 0600 创建，静态文件通常需要被前置服务器（Nginx 等）读取。
-	os.Chmod(tempPath, 0o644)
+	os.Chmod(tempPath, 0o644) // 原本也忽略错误，显式标记
 	if err := os.Rename(tempPath, filepath.Join(t.staticDir, t.name)); err != nil {
-		_ = os.Remove(tempPath)
+		os.Remove(tempPath)
 		return err
 	}
 	return nil
+}
+
+// Abort 放弃保存：关闭并删除临时文件，不发布静态文件。
+func (t *staticStorage) Abort() error {
+	if t.closed {
+		return nil
+	}
+	t.closed = true
+	if t.file == nil {
+		return nil
+	}
+	tempPath := t.file.Name()
+	closeErr := t.file.Close()
+	t.file = nil
+	return errors.Join(closeErr, os.Remove(tempPath))
 }

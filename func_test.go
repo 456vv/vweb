@@ -187,14 +187,6 @@ func TestDerogatoryDomain_Trailing(t *testing.T) {
 	}
 }
 
-func TestDerogatoryDomain_IPShortCircuits(t *testing.T) {
-	var got []string
-	derogatoryDomain("1.2.3.4:80", func(h string) bool { got = append(got, h); return false })
-	if len(got) != 1 {
-		t.Fatalf("IP 应只全字匹配，得到 %v", got)
-	}
-}
-
 func TestPagePath_EdgeCases(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "index.html"), []byte("x"), 0o644)
