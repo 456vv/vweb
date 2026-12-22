@@ -942,75 +942,13 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 		rootPath   = rootDir(r.URL.Path)
 		pagePath   = r.URL.Path
 		findStatic bool
+		urlStr     = absoluteURL(r).String()
 	)
-
-	//** 转发URL
-	urlStr := absoluteURL(r).String()
-	urlPath := r.URL.Path
-	if len(forwards) != 0 {
-		var rules []compiledForward
-		derogatoryDomain(r.Host, func(h string) (ok bool) {
-			rules, ok = forwards[h]
-			return
-		})
-		for i := range rules {
-			fc := &rules[i]
-			if fc.rewriter == nil {
-				continue
-			}
-			var (
-				rpath   string
-				rewried bool
-			)
-			// 这个fc.isURL 为什么为true,如果用户设置了fc.redirectCode<0。则传入全量地址
-			if fc.isURL {
-				// 是代理，不属于301或302转发
-				rpath, rewried = fc.rewriter.Rewrite(urlStr)
-			} else {
-				// 内部路径重写
-				rpath, rewried = fc.rewriter.Rewrite(urlPath)
-			}
-			if rewried {
-				if fc.redirectCode > 0 {
-					// 重定向,并退出
-					http.Redirect(rw, r, rpath, fc.redirectCode)
-					return
-				}
-
-				urlPath = rpath
-				// tcp:// 是裸隧道目标，不能交给 forward（HTTP RoundTrip）。
-				if hostport, ok := proxyTunnelTarget(urlPath); ok {
-					if fc.proxy == nil {
-						httpError(rw, conf.Directory.Root, conf.ErrorPage, "server: 隧道规则未绑定可用的代理客户端", http.StatusBadGateway)
-						return
-					}
-					if ferr := fc.proxy.tunnel(rw, r, hostport, conf); ferr != nil {
-						T.errorf("server: 隧道 %s 失败：%v\n", urlPath, ferr)
-					}
-					return
-				}
-				if u, ok := proxyRouteTarget(urlPath, r.URL.RawQuery); ok {
-					if fc.proxy == nil {
-						httpError(rw, conf.Directory.Root, conf.ErrorPage, "server: 转发规则未绑定可用的代理客户端", http.StatusBadGateway)
-						return
-					}
-					if ferr := fc.proxy.forward(rw, r, u, conf); ferr != nil {
-						T.errorf("server: 转发 %s 失败：%v\n", urlPath, ferr)
-					}
-					return
-				}
-
-				if fc.end {
-					break
-				}
-			}
-		}
-	}
 
 	//** 静态文件
 	// 直接读取缓存文件
 	if conf.Dynamic.Cache && conf.Dynamic.CacheStaticFileDir != "" {
-		uPath := urlPath
+		uPath := pagePath
 		cDir := conf.Dynamic.CacheStaticFileDir
 		if !filepath.IsAbs(cDir) {
 			uPath = path.Join("/", cDir, uPath)
@@ -1031,9 +969,72 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 
 	// 表示【不】存在静态文件
 	if !findStatic {
-		//** 文件存在
-		rootPath = rootDir(urlPath)
-		if _, pagePath, err = vweb.PagePath(rootPath, urlPath, conf.IndexFile); err != nil {
+
+		//** 转发URL
+		if len(forwards) != 0 {
+			var rules []compiledForward
+			derogatoryDomain(r.Host, func(h string) (ok bool) {
+				rules, ok = forwards[h]
+				return
+			})
+
+			for i := range rules {
+				fc := &rules[i]
+				if fc.rewriter == nil {
+					continue
+				}
+				var (
+					rpath   string
+					rewried bool
+				)
+				// 这个fc.isURL 为什么为true,如果用户设置了fc.redirectCode<0。则传入全量地址
+				if fc.isURL {
+					// 是代理，不属于301或302转发
+					rpath, rewried = fc.rewriter.Rewrite(urlStr)
+				} else {
+					// 内部路径重写
+					rpath, rewried = fc.rewriter.Rewrite(pagePath)
+				}
+				if rewried {
+					if fc.redirectCode > 0 {
+						// 重定向,并退出
+						http.Redirect(rw, r, rpath, fc.redirectCode)
+						return
+					}
+
+					// tcp:// 是裸隧道目标，不能交给 forward（HTTP RoundTrip）。
+					if hostport, ok := proxyTunnelTarget(rpath); ok {
+						if fc.proxy == nil {
+							httpError(rw, conf.Directory.Root, conf.ErrorPage, "server: 隧道规则未绑定可用的代理客户端", http.StatusBadGateway)
+							return
+						}
+						if ferr := fc.proxy.tunnel(rw, r, hostport, conf); ferr != nil {
+							T.errorf("server: 隧道 %s 失败：%v\n", rpath, ferr)
+						}
+						return
+					}
+					if u, ok := proxyRouteTarget(rpath, r.URL.RawQuery); ok {
+						if fc.proxy == nil {
+							httpError(rw, conf.Directory.Root, conf.ErrorPage, "server: 转发规则未绑定可用的代理客户端", http.StatusBadGateway)
+							return
+						}
+						if ferr := fc.proxy.forward(rw, r, u, conf); ferr != nil {
+							T.errorf("server: 转发 %s 失败：%v\n", rpath, ferr)
+						}
+						return
+					}
+
+					pagePath = rpath
+					rootPath = rootDir(pagePath)
+					if fc.end {
+						break
+					}
+				}
+			}
+		}
+
+		//** 检查文件存在
+		if _, pagePath, err = vweb.PagePath(rootPath, pagePath, conf.IndexFile); err != nil {
 			// 404 无法找到指定位置的资源。这也是一个常用的应答。
 			httpError(rw, rootPath, conf.ErrorPage, err.Error(), http.StatusNotFound)
 			return
