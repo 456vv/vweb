@@ -1,7 +1,7 @@
 package dynamic
 
 import (
-	"errors"
+	"fmt"
 
 	"github.com/456vv/vweb/v3"
 )
@@ -12,5 +12,5 @@ func Module(name string) (vweb.DynamicTemplater, error) {
 	if d, ok := dynamicList[name]; ok {
 		return d(), nil
 	}
-	return nil, errors.New("vweb: the file type does not support dynamic parsing")
+	return nil, fmt.Errorf("vweb: the file type %q does not support dynamic parsing", name)
 }

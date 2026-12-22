@@ -63,6 +63,24 @@ func evalPathWithinRoot(rootAbs, targetAbs string) (string, error) {
 	return realTarget, nil
 }
 
+// realRootPath 返回 rootPath 的绝对真实路径（解析符号链接与 Windows 目录联接）。
+// 无法解析时退回 filepath.Abs 的结果；Abs 也失败时原样返回。
+//
+// 动态模板解释器（如 yaegi2）会把根目录当作 GOPATH，并在内部调用标准库
+// filepath.EvalSymlinks；而 Go 1.23 起的 Windows 标准库实现不再解析目录联接
+// （junction），所以传给解释器之前要先用这里的实现转成不含重解析点的真实路径。
+func realRootPath(rootPath string) string {
+	abs, err := filepath.Abs(rootPath)
+	if err != nil {
+		return rootPath
+	}
+	real, err := symlink.EvalSymlinks(abs)
+	if err != nil {
+		return abs
+	}
+	return real
+}
+
 // resolvePagePath 规范化页面路径，并保证最终文件位于 rootPath 之下（含符号链接校验）。
 //
 // 支持 /a/../b：path.Clean("/"+pagePath) 消解 ".."，前导 "/" 保证不能越出根。

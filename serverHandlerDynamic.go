@@ -528,7 +528,15 @@ func (T *ServerHandlerDynamic) parseTemplate(pagePath string, r io.Reader) (Dyna
 		return nil, errors.New("vweb: Module returned nil templater without error")
 	}
 
-	exec.SetPath(T.RootPath, pagePath)
+	// 解释器会把 root 当作 GOPATH 做路径解析（如 yaegi2 内部调用
+	// filepath.EvalSymlinks）；Windows 上 Go 1.23+ 的标准库不再解析目录联接
+	// （junction），所以本地文件系统模式下先转成真实路径再传入。虚拟存储
+	// （ReadFile != nil）的 RootPath 是逻辑前缀，保持原样。
+	root := T.RootPath
+	if T.ReadFile == nil {
+		root = realRootPath(root)
+	}
+	exec.SetPath(root, pagePath)
 	if err = exec.Parse(buf); err != nil {
 		exec.Close()
 		return nil, fmt.Errorf("vweb: Template parsing failed: %w", err)

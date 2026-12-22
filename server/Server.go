@@ -25,6 +25,7 @@ import (
 	"github.com/456vv/vmap/v2"
 	"github.com/456vv/vweb/v3"
 	"github.com/456vv/vweb/v3/acme/autocert"
+	"github.com/456vv/vweb/v3/internal/symlink"
 	"github.com/456vv/vweb/v3/server/config"
 )
 
@@ -2226,13 +2227,15 @@ func safeJoinRoot(rootDir, rel string) (string, error) {
 	}
 
 	// 上面只是字符串检查。根目录内的符号链接可以指向站点外文件，
-	// 必须解析真实路径后再次校验。根目录本身也可能是符号链接（如 macOS 的 /var），
-	// 两边都解析后再比较。
-	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	// 必须解析真实路径后再次校验。根目录本身也可能是符号链接（如 macOS 的 /var，
+	// 或 Windows 的目录联接 junction）。这里不能用标准库 filepath.EvalSymlinks：
+	// Windows 上 Go 1.23+ 的标准库不解析目录联接（junction），会把 junction 当作
+	// 非目录组件返回 ENOTDIR，因此统一走 internal/symlink（同时识别符号链接与 junction）。
+	rootReal, err := symlink.EvalSymlinks(rootAbs)
 	if err != nil {
 		rootReal = rootAbs
 	}
-	realPath, err := filepath.EvalSymlinks(p)
+	realPath, err := symlink.EvalSymlinks(p)
 	if err != nil {
 		return "", err
 	}
