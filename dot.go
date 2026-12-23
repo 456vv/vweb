@@ -132,15 +132,11 @@ func (T *Dot) statusCode() int {
 }
 
 // Response 数据写入响应
-//
-//	Responser     响应
 func (T *Dot) Response() Responser {
 	return T.response()
 }
 
-// Session 用户的会话缓存
-//
-//	Sessioner  会话缓存
+// Session 用户的Cookie会话缓存
 func (T *Dot) Session() Sessioner {
 	if T.Site == nil || T.Site.sessions == nil {
 		return nil
@@ -148,9 +144,15 @@ func (T *Dot) Session() Sessioner {
 	return T.Site.sessions.Session(T.W, T.R)
 }
 
+// Sessions 用户的自己义会话缓存
+func (T *Dot) Sessions() Sessionser {
+	if T.Site == nil || T.Site.sessions == nil {
+		return nil
+	}
+	return T.Site.sessions
+}
+
 // Global 全站缓存
-//
-//	Globaler	公共缓存
 func (T *Dot) Global() Globaler {
 	if T.Site == nil || T.Site.global == nil {
 		return nil
@@ -159,8 +161,6 @@ func (T *Dot) Global() Globaler {
 }
 
 // Cookie 用户的Cookie
-//
-//	Cookier	接口
 func (T *Dot) Cookie() Cookier {
 	return &Cookie{
 		W: T.W,
@@ -169,8 +169,6 @@ func (T *Dot) Cookie() Cookier {
 }
 
 // Swap 信息交换
-//
-//	Swaper  映射
 func (T *Dot) Swap() *vmap.Map {
 	if T.exchange == nil {
 		vm := vmap.NewMap()

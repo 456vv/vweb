@@ -11,6 +11,14 @@ import (
 	"github.com/456vv/vmap/v2"
 )
 
+type Sessionser interface {
+	New() *Session
+	Get(id string) (*Session, bool)
+	Set(id string, s *Session) *Session
+	Del(id string)
+	Len() int
+}
+
 // manageSession 包装单个 Session，记录最近访问时间与是否已标记不可用。
 type manageSession struct {
 	s           *Session
@@ -34,7 +42,7 @@ type manageSession struct {
 //	sess := ss.Session(w, r) // 自动读 Cookie 或新建并 Set-Cookie
 type Sessions struct {
 	Expired time.Duration // 保存 session 时间长
-	Name    string        // Cookie 名
+	Name    string        //  令牌名称
 	Size    int           // 会话 ID 长度
 	Salt    string        // 加盐
 
@@ -210,10 +218,10 @@ func (T *Sessions) generateSessionID() (string, error) {
 	return AddSalt(rnd, T.Salt), nil
 }
 
-// SessionID 从请求 Cookie 中读取会话标识。
+// Token 从请求 Cookie 中读取会话标识。
 //
 // 返回：id 字符串，或错误（请求为空、Cookie 名未配置、客户端无该 Cookie）
-func (T *Sessions) SessionID(req *http.Request) (id string, err error) {
+func (T *Sessions) Token(req *http.Request) (id string, err error) {
 	if req == nil {
 		return "", fmt.Errorf("vweb: 请求为空，无法读取会话ID")
 	}
@@ -222,7 +230,7 @@ func (T *Sessions) SessionID(req *http.Request) (id string, err error) {
 	defer T.mu.RUnlock()
 
 	if T.Name == "" {
-		return "", fmt.Errorf("vweb: 会话名称(Cookie名)不能为空")
+		return "", fmt.Errorf("vweb: 会话名称不能为空")
 	}
 	c, err := req.Cookie(T.Name)
 	if err != nil || c == nil || c.Value == "" {
@@ -231,32 +239,12 @@ func (T *Sessions) SessionID(req *http.Request) (id string, err error) {
 	return c.Value, nil
 }
 
-// NewSession 按 id 新建或返回已有会话。
-func (T *Sessions) NewSession(id string) *Session {
-	T.mu.Lock()
-	if s, ok := T.getSessionLocked(id); ok {
-		T.mu.Unlock()
-		return s
-	}
-	s, toFree := T.setSessionLocked(id, new(Session))
-	T.mu.Unlock()
-	if toFree != nil {
-		toFree.Free()
-		toFree.Reset()
-	}
-	return s
-}
-
-// GetSession 使用 id 读取会话；过期则标记并异步 Free，返回 (nil, false)。
+// Get 使用 id 读取会话；过期则标记并异步 Free，返回 (nil, false)。
 // 成功时会刷新 recent 时间戳。
-func (T *Sessions) GetSession(id string) (*Session, bool) {
+func (T *Sessions) Get(id string) (*Session, bool) {
 	T.mu.RLock()
 	defer T.mu.RUnlock()
 
-	return T.getSessionLocked(id)
-}
-
-func (T *Sessions) getSessionLocked(id string) (*Session, bool) {
 	mse, ok := T.ss.GetHas(id)
 	if !ok {
 		return nil, false
@@ -299,8 +287,8 @@ func (T *Sessions) triggerDeadSession(ms *manageSession, expired time.Duration) 
 	return true, nil
 }
 
-// SetSession 写入会话；若同 id 已有不同 Token 的旧会话，则标记旧会话待 Free。
-func (T *Sessions) SetSession(id string, s *Session) *Session {
+// Set 写入会话；若同 id 已有不同 Token 的旧会话，则标记旧会话待 Free。
+func (T *Sessions) Set(id string, s *Session) *Session {
 	T.mu.Lock()
 	result, toFree := T.setSessionLocked(id, s)
 	T.mu.Unlock()
@@ -338,8 +326,8 @@ func (T *Sessions) setSessionLocked(id string, s *Session) (result, toFree *Sess
 	return s, toFree
 }
 
-// DelSession 删除指定 id 的会话并 Free。
-func (T *Sessions) DelSession(id string) {
+// Del 删除指定 id 的会话并 Free。
+func (T *Sessions) Del(id string) {
 	T.mu.Lock()
 	inf, ok := T.ss.GetHas(id)
 	if !ok {
@@ -347,7 +335,7 @@ func (T *Sessions) DelSession(id string) {
 		return
 	}
 	ms, ok := inf.(*manageSession)
-	// 先标记不可用：阻断 GetSession，也告知 SetSession 无需再 Free
+	// 先标记不可用：阻断 Get，也告知 SetSession 无需再 Free
 	if !ok || ms == nil || ms.s == nil || ms.unavailable.Swap(true) {
 		T.mu.Unlock()
 		return
@@ -379,8 +367,8 @@ func (T *Sessions) Session(rw http.ResponseWriter, req *http.Request) Sessioner 
 
 	// 1. 请求 Cookie 里已有有效会话：复用。
 	if req != nil {
-		if id, err := T.SessionID(req); err == nil {
-			if s, ok := T.GetSession(id); ok {
+		if id, err := T.Token(req); err == nil {
+			if s, ok := T.Get(id); ok {
 				stripForeignSetCookie(wh, name, s.Token())
 				return s
 			}
@@ -391,13 +379,13 @@ func (T *Sessions) Session(rw http.ResponseWriter, req *http.Request) Sessioner 
 		if c.Name != name {
 			continue
 		}
-		if s, ok := T.GetSession(c.Value); ok {
+		if s, ok := T.Get(c.Value); ok {
 			return s
 		}
 	}
 
 	// 3. 生成新会话
-	s := T.newRandomSession()
+	s := T.New()
 	cookie := &http.Cookie{
 		Name:     name,
 		Value:    s.Token(),
@@ -414,10 +402,10 @@ func (T *Sessions) Session(rw http.ResponseWriter, req *http.Request) Sessioner 
 	return s
 }
 
-// newRandomSession 生成不冲突的会话 ID（最多重试 8 次，失败则用时间戳兜底并限流警告）。
-func (T *Sessions) newRandomSession() *Session {
+// New 生成不冲突的会话 ID（最多重试 8 次，失败则用时间戳兜底并限流警告）。
+func (T *Sessions) New() *Session {
 	const maxRetry = 8
-	for i := 0; i < maxRetry; i++ {
+	for range maxRetry {
 		T.mu.Lock()
 		id, err := T.generateSessionID()
 		if err != nil || T.ss.Has(id) {
@@ -438,7 +426,7 @@ func (T *Sessions) newRandomSession() *Session {
 	T.mu.Lock()
 	id, err := T.generateSessionID()
 	if err != nil {
-		id = "err"
+		id = "id"
 	}
 	id = fmt.Sprintf("%s-%x", id, time.Now().UnixNano())
 	for T.ss.Has(id) {

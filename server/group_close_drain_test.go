@@ -76,7 +76,7 @@ func newDrainTunnel(t *testing.T, shutdownConn bool) (*Group, *vweb.Site, *tunne
 		ss.Name = "VID"
 		ss.Expired = 0
 	})
-	site.Sessions().NewSession("tok").Set("user", 42)
+	site.Sessions().New().Set("user", 42)
 
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -125,7 +125,7 @@ func newDrainTunnel(t *testing.T, shutdownConn bool) (*Group, *vweb.Site, *tunne
 func TestGroupCloseWaitsInflightTunnel(t *testing.T) {
 	g, site, obs := newDrainTunnel(t, false)
 
-	if _, ok := site.Sessions().GetSession("tok"); !ok {
+	if _, ok := site.Sessions().Get("tok"); !ok {
 		t.Fatal("在途期间会话应存在")
 	}
 
@@ -205,7 +205,7 @@ func TestGroupCloseDrainTimeoutThenReleases(t *testing.T) {
 	}
 
 	// 隧道仍在途，但资源已被释放：这是超时后的已知降级行为（会打印告警）。
-	if _, ok := site.Sessions().GetSession("tok"); ok {
+	if _, ok := site.Sessions().Get("tok"); ok {
 		t.Error("超时关闭后会话不应再可读")
 	}
 	obs.release()

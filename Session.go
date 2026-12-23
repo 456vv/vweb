@@ -17,7 +17,7 @@ import (
 //	sess.Set("user_id", 42)
 //	if v, ok := sess.GetHas("user_id"); ok { ... }
 type Sessioner interface {
-	Token() string                                        // 会话唯一编号（Cookie 值）
+	Token() string                                        // 会话唯一编号（令牌 值）
 	Set(key, val any)                                     // 设置键值
 	Has(key any) bool                                     // 是否存在键
 	Get(key any) any                                      // 读取（不存在返回 nil）
@@ -29,6 +29,7 @@ type Sessioner interface {
 	TTL(key any) (time.Duration, bool)                    // 查询键剩余存活时间
 	Reset()                                               // 清空所有键（触发过期清理）
 	Defer(call any, args ...any) error                    // 会话销毁时执行的延迟回调
+	Len() int                                             // 查询当前会话内键值对数量（不包括已过期）
 }
 
 // Session 会话用于用户保存数据。
