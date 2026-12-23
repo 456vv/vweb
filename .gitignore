@@ -3,3 +3,4 @@ server/cmd/main/bin/
 .history/
 .continue
 .git
+cmd/main/bin/

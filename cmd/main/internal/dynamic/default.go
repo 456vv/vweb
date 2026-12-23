@@ -1,20 +1,16 @@
 package dynamic
 
 import (
-	"errors"
+	"fmt"
 
 	"github.com/456vv/vweb/v3"
-	"github.com/456vv/x/vweb_dynamic"
 )
 
+var dynamicList = make(map[string]func() vweb.DynamicTemplater)
+
 func Module(name string) (vweb.DynamicTemplater, error) {
-	switch name {
-	case "yaegi":
-		return &vweb_dynamic.Yaegi{}, nil
-	case "igop", "ixgo":
-		return &vweb_dynamic.Ixgo{}, nil
-	case "wasm-01000000", "wasm-02000000":
-		return &vweb_dynamic.Wazero{}, nil
+	if d, ok := dynamicList[name]; ok {
+		return d(), nil
 	}
-	return nil, errors.New("vweb: the file type does not support dynamic parsing")
+	return nil, fmt.Errorf("vweb: the file type %q does not support dynamic parsing", name)
 }

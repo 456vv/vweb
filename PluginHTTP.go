@@ -1,12 +1,11 @@
 package vweb
 
 import (
-	"context"
-	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
-	"time"
+
+	"github.com/456vv/vweb/v3/proxy"
 )
 
 // PluginHTTP http插件接口
@@ -36,33 +35,24 @@ func (T *PluginHTTPClient) Connection() (PluginHTTP, error) {
 	if T.Tr == nil {
 		return nil, errors.New("vweb: Tr字段不可以为空！")
 	}
-	if T.Dialer == nil {
-		T.Dialer = &net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-			DualStack: true,
-		}
+
+	phttp := &pluginHTTP{
+		tr:     T.Tr,
+		host:   T.Host,
+		scheme: T.Scheme,
 	}
-	if T.Addr != "" {
-		if T.Tr.DialContext == nil {
-			T.Tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return T.Dialer.DialContext(ctx, network, T.Addr)
-			}
-		}
-		if T.Tr.TLSClientConfig != nil {
-			T.Tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return tls.DialWithDialer(T.Dialer, network, T.Addr, T.Tr.TLSClientConfig)
-			}
-		}
+	if T.Addr != "" && T.Tr.Proxy == nil {
+		phttp.rewriteHost = T.Addr
 	}
-	return &pluginHTTP{tr: T.Tr, host: T.Host, scheme: T.Scheme}, nil
+	return phttp, nil
 }
 
 // pluginHTTP 连接HTTP
 type pluginHTTP struct {
-	tr     *http.Transport
-	host   string
-	scheme string
+	tr          *http.Transport
+	host        string
+	scheme      string
+	rewriteHost string
 }
 
 // 插件类型
@@ -79,43 +69,14 @@ func (T *pluginHTTP) Type() PluginType {
 func (T *pluginHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resp, err := T.RoundTrip(r)
 	if err != nil {
-		// 504错误是（网关超时） 服务器作为网关或代理，但是没有及时从上游服务器收到请求。
+		// 504 网关超时：作为代理，未及时从上游收到请求
 		http.Error(w, err.Error(), http.StatusGatewayTimeout)
 		return
 	}
-	// 写入header标头
-	rh := resp.Header
-	wh := w.Header()
-	// 删除服务器默认增加的标头
-	wh.Del("Content-Type")
-	wh.Del("Server")
-	for key, values := range rh {
-		for _, value := range values {
-			wh.Add(key, value)
-		}
-	}
-	// 写入状态码
-	w.WriteHeader(resp.StatusCode)
-	// 写入body数据
-	body := resp.Body
-	defer body.Close()
-	// io.Copy(rw, body)
-	p := make([]byte, defaultDataBufioSize)
-	flush := w.(http.Flusher)
-	for {
-		nr, er := body.Read(p)
-		if nr > 0 {
-			nw, ew := w.Write(p[:nr])
-			if ew != nil || nr != nw {
-				// 日志
-				break
-			}
-			flush.Flush()
-		}
-		if er != nil {
-			// 日志
-			break
-		}
+	// 剥离逐跳标头、补 Trailer 声明并流式写回（与 serveHTTP 的转发共用实现）。
+	if err := proxy.WriteResponse(w, resp); err != nil {
+		// 写失败通常是客户端已断开或上游截断，保持沉默避免刷屏。
+		_ = err
 	}
 }
 
@@ -125,9 +86,13 @@ func (T *pluginHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //	resp *http.Response        响应
 //	err error                  错误
 func (T *pluginHTTP) RoundTrip(r *http.Request) (resp *http.Response, err error) {
+	outreq := r.Clone(r.Context())
+	// 服务端请求的 RequestURI 对客户端请求无意义；清掉以免日后换成 http.Client 时踩坑。
+	outreq.RequestURI = ""
+	proxy.RemoveHopHeaders(outreq.Header)
 	// 由于req中的URL不完整，需要补充
-	T.fillCompleteURL(r)
-	return T.tr.RoundTrip(r)
+	T.fillCompleteURL(outreq)
+	return T.tr.RoundTrip(outreq)
 }
 
 // fillCompleteURL 补充完整URL
@@ -138,9 +103,19 @@ func (T *pluginHTTP) fillCompleteURL(r *http.Request) {
 		r.Host = T.host
 		r.Header.Set("Host", r.Host)
 	}
-	r.URL.Host = r.Host
+	if T.rewriteHost != "" {
+		r.URL.Host = T.rewriteHost
+	} else if r.URL.Host == "" {
+		r.URL.Host = r.Host
+	}
 	if r.URL.Scheme == "" {
-		r.URL.Scheme = T.scheme
+		if T.scheme != "" {
+			r.URL.Scheme = T.scheme
+		} else if r.TLS != nil {
+			r.URL.Scheme = "https"
+		} else {
+			r.URL.Scheme = "http"
+		}
 	}
 }
 

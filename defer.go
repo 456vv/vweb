@@ -22,11 +22,17 @@ func (T *ExecCall) Func(call any, args ...any) error {
 	}
 
 	// 1. 快速检查：是否为函数且非空
-	if fn.Kind() == reflect.Pointer {
+	if fn.IsValid() && fn.Kind() == reflect.Pointer {
+		if fn.IsNil() {
+			return fmt.Errorf("vweb: function pointer is nil")
+		}
 		fn = fn.Elem()
 	}
+	if !fn.IsValid() {
+		return fmt.Errorf("vweb: call parameter is invalid reflect.Value")
+	}
 	if fn.Kind() != reflect.Func {
-		return fmt.Errorf("vweb: call parameter is not a func, got %s", fn.Kind())
+		return fmt.Errorf("vweb: call parameter is not a func, got %s (only single-level pointer to func is supported)", fn.Kind())
 	}
 	if fn.IsNil() {
 		return fmt.Errorf("vweb: function is nil")
@@ -48,33 +54,46 @@ func (T *ExecCall) Func(call any, args ...any) error {
 		}
 	}
 
-	// 3. 预分配 reflect.Value 切片，减少多次 append 的内存分配
-	// 我们统一使用 Call() 而不是 CallSlice()，这样逻辑更清晰，性能差异微乎其微
-	prepArgs := make([]reflect.Value, argLen)
-
-	for i := range argLen {
-		var targetType reflect.Type
-		if isVariadic && i >= numIn-1 {
-			targetType = ft.In(numIn - 1).Elem() // 可变参数的元素类型
-		} else {
-			targetType = ft.In(i)
+	// 3. 预分配 reflect.Value 切片
+	var prepArgs []reflect.Value
+	if isVariadic {
+		fixed := numIn - 1
+		prepArgs = make([]reflect.Value, numIn)
+		for i := range fixed {
+			v, err := convertArg(args[i], ft.In(i), i)
+			if err != nil {
+				return err
+			}
+			prepArgs[i] = v
 		}
 
-		if args[i] == nil {
-			// 处理 nil 参数
-			prepArgs[i] = reflect.Zero(targetType)
+		// 可变参数：对齐 Go 原生语义
+		//   - 零个可变参数 → nil 切片（reflect.Zero）
+		//   - 至少一个可变参数 → MakeSlice 逐元素填充
+		sliceType := ft.In(fixed)
+		nVar := argLen - fixed
+		if nVar == 0 {
+			prepArgs[fixed] = reflect.Zero(sliceType)
 		} else {
-			argV := reflect.ValueOf(args[i])
-			argT := argV.Type()
-
-			// 类型检查与转换
-			if argT.AssignableTo(targetType) {
-				prepArgs[i] = argV
-			} else if argT.ConvertibleTo(targetType) {
-				prepArgs[i] = argV.Convert(targetType)
-			} else {
-				return fmt.Errorf("vweb: arg[%d] type mismatch: cannot convert %s to %s", i, argT, targetType)
+			elemType := sliceType.Elem()
+			sliceVal := reflect.MakeSlice(sliceType, nVar, nVar)
+			for i := range nVar {
+				v, err := convertArg(args[fixed+i], elemType, fixed+i)
+				if err != nil {
+					return err
+				}
+				sliceVal.Index(i).Set(v)
 			}
+			prepArgs[fixed] = sliceVal
+		}
+	} else {
+		prepArgs = make([]reflect.Value, argLen)
+		for i := range argLen {
+			v, err := convertArg(args[i], ft.In(i), i)
+			if err != nil {
+				return err
+			}
+			prepArgs[i] = v
 		}
 	}
 
@@ -83,19 +102,47 @@ func (T *ExecCall) Func(call any, args ...any) error {
 	return nil
 }
 
+// [FIX-Bug1] convertArg 抽出原 Func() 内的单参数类型转换逻辑，
+// 便于固定参数与可变参数两条路径复用，避免逻辑重复。
+func convertArg(a any, targetType reflect.Type, idx int) (reflect.Value, error) {
+	if a == nil {
+		return reflect.Zero(targetType), nil
+	}
+	argV := reflect.ValueOf(a)
+	argT := argV.Type()
+
+	if argT.AssignableTo(targetType) {
+		return argV, nil
+	}
+	// 数字↔字符串的 reflect.Convert 语义是 rune，不是文本，显式拒绝。
+	if argT.Kind() == reflect.String || targetType.Kind() == reflect.String {
+		if argT.Kind() != targetType.Kind() {
+			return reflect.Value{}, fmt.Errorf("vweb: arg[%d] 拒绝字符串与%s间的隐式转换", idx, argT.Kind())
+		}
+		return argV.Convert(targetType), nil
+	}
+	if argV.CanConvert(targetType) {
+		return argV.Convert(targetType), nil
+	}
+	return reflect.Value{}, fmt.Errorf("vweb: arg[%d] type mismatch: cannot convert %s to %s", idx, argT, targetType)
+}
+
 // Exec 执行函数
 func (T *ExecCall) Exec() []any {
 	if !T.fun.IsValid() {
 		return nil
 	}
 
-	// 无论是否是可变参数函数，只要参数已经展开平铺，都可以直接用 Call
-	var rvs []reflect.Value = T.fun.Call(T.arg)
-
+	ft := T.fun.Type()
+	var rvs []reflect.Value
+	if ft.IsVariadic() {
+		rvs = T.fun.CallSlice(T.arg)
+	} else {
+		rvs = T.fun.Call(T.arg)
+	}
 	if len(rvs) == 0 {
 		return nil
 	}
-
 	ret := make([]any, len(rvs))
 	for i, rv := range rvs {
 		ret[i] = rv.Interface()
@@ -105,8 +152,9 @@ func (T *ExecCall) Exec() []any {
 
 // ExitCall 任务管理
 type ExitCall struct {
-	efs []*ExecCall
-	m   sync.Mutex
+	efs    []*ExecCall
+	m      sync.Mutex
+	closed bool
 }
 
 // 使用对象池减少 ExecCall 频繁创建销毁的开销
@@ -116,32 +164,58 @@ var execCallPool = sync.Pool{
 	},
 }
 
+// Defer 注册回调。
+// 参数 call: 函数；args: 参数。
 func (T *ExitCall) Defer(call any, args ...any) error {
 	// 从池中获取对象
 	df := execCallPool.Get().(*ExecCall)
 	if err := df.Func(call, args...); err != nil {
-		execCallPool.Put(df) // 出错放回
+		df.arg = nil
+		df.fun = reflect.Value{}
+		execCallPool.Put(df)
 		return err
 	}
 
+	// 持锁二次校验 closed，避免与 Free 竞争导致 Defer 泄漏。
 	T.m.Lock()
+	if T.closed {
+		T.m.Unlock()
+		df.arg = nil
+		df.fun = reflect.Value{}
+		execCallPool.Put(df)
+		return fmt.Errorf("vweb: exit call is already freed")
+	}
 	T.efs = append(T.efs, df)
 	T.m.Unlock()
 	return nil
 }
 
+// Free 执行队列中全部回调。
 func (T *ExitCall) Free() {
 	T.m.Lock()
+	if T.closed {
+		T.m.Unlock()
+		return
+	}
+	T.closed = true
 	calls := T.efs
 	T.efs = nil // 尽早释放引用
 	T.m.Unlock()
 
 	// 倒序执行
 	for i := len(calls) - 1; i >= 0; i-- {
-		calls[i].Exec()
-		// 清理并放回对象池
-		calls[i].arg = nil
-		calls[i].fun = reflect.Value{}
-		execCallPool.Put(calls[i])
+		// 单个 Defer 函数 panic 不应中断后续 Defer 执行，
+		// 且必须保证 ExecCall 放回池中，否则对象池持续泄露。
+		func(c *ExecCall) {
+			defer func() {
+				if r := recover(); r != nil {
+					// 恢复执行，避免因用户回调 panic 中断清理流程
+				}
+				c.arg = nil
+				c.fun = reflect.Value{}
+				execCallPool.Put(c)
+			}()
+			c.Exec()
+		}(calls[i])
 	}
 }

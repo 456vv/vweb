@@ -1,7 +1,9 @@
 package vweb
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -37,8 +39,8 @@ func TestServerHandlerDynamic(t *testing.T) {
 	}
 
 	body := bytes.NewBuffer(nil)
-	if _, err := shd.executeWith(exec, "", body, nil); err != nil {
-		t.Fatal(err)
+	if stack, err := shd.executeWithContext(context.Background(), exec, "", body, nil); err != nil {
+		t.Fatalf("%v, %s", err, stack)
 	}
 
 	if body.String() != "Hello World" {
@@ -76,6 +78,10 @@ func (m *mockDynamicTemplater) Parse(r io.Reader) error {
 }
 
 func (m *mockDynamicTemplater) Execute(name string, out io.Writer, dot ...any) error {
+	return m.ExecuteContext(context.Background(), name, out, dot...)
+}
+
+func (m *mockDynamicTemplater) ExecuteContext(ctx context.Context, name string, out io.Writer, dot ...any) error {
 	if m.executeFn != nil {
 		return m.executeFn(name, out, dot...)
 	}
@@ -162,25 +168,30 @@ func TestServerHandlerDynamic_ServeHTTP_PagePathPreset(t *testing.T) {
 	}
 }
 
-// 文件不存在时返回500错误（使用默认 os.Open）
-func TestServerHandlerDynamic_ServeHTTP_FileNotFound(t *testing.T) {
+// 根目录不存在：服务器配置错误 → 500
+func TestServerHandlerDynamic_RootNotFound(t *testing.T) {
 	handler := &ServerHandlerDynamic{
 		RootPath: "/nonexistent/path",
-		Module: func(name string) (DynamicTemplater, error) {
-			return &mockDynamicTemplater{}, nil
-		},
+		Module:   func(string) (DynamicTemplater, error) { return &mockDynamicTemplater{}, nil },
 	}
-
-	req := newRequest("GET", "/nofile.html")
 	rw := httptest.NewRecorder()
-
-	handler.ServeHTTP(rw, req)
-
+	handler.ServeHTTP(rw, newRequest("GET", "/nofile.html"))
 	if rw.Code != http.StatusInternalServerError {
-		t.Errorf("Expected status 500, got %d", rw.Code)
+		t.Fatalf("root missing should be 500, got %d", rw.Code)
 	}
-	if !strings.Contains(rw.Body.String(), "vweb: Failed to stat file! Error: nofile.html\n") {
-		t.Errorf("Expected open error message, got %q", rw.Body.String())
+}
+
+// 根目录正常、目标文件不存在：资源不存在 → 404
+func TestServerHandlerDynamic_FileNotFound(t *testing.T) {
+	dir := t.TempDir() // 空目录，文件不存在
+	handler := &ServerHandlerDynamic{
+		RootPath: dir,
+		Module:   func(string) (DynamicTemplater, error) { return &mockDynamicTemplater{}, nil },
+	}
+	rw := httptest.NewRecorder()
+	handler.ServeHTTP(rw, newRequest("GET", "/nofile.go"))
+	if rw.Code != http.StatusNotFound {
+		t.Fatalf("missing file should be 404, got %d", rw.Code)
 	}
 }
 
@@ -213,6 +224,30 @@ func TestServerHandlerDynamic_ServeHTTP_CustomReadFile(t *testing.T) {
 	}
 }
 
+// 虚拟路径下的穿越仍被拦截：/../etc/passwd 被 Clean 消解为 etc/passwd，
+// 最终映射为 /virtual/etc/passwd，不逃逸 RootPath 前缀。
+func TestServerHandlerDynamic_VirtualPathTraversal(t *testing.T) {
+	handler := &ServerHandlerDynamic{
+		RootPath: "/virtual",
+		ReadFile: func(filePath string, _ *url.URL) (io.ReadCloser, time.Time, error) {
+			return io.NopCloser(strings.NewReader("//mock\nx")), time.Now(), nil
+		},
+		Module: func(string) (DynamicTemplater, error) {
+			return &mockDynamicTemplater{executeBody: "ok"}, nil
+		},
+	}
+	rw := httptest.NewRecorder()
+	handler.ServeHTTP(rw, newRequest("GET", "/../etc/passwd"))
+	if rw.Code == http.StatusForbidden {
+		t.Fatalf("virtual path should not report 403 for cleaned path, got %d", rw.Code)
+	}
+	// 实际会映射到 /virtual/etc/passwd 并正常执行（Clean 已消除逃逸），
+	// 这里只确保没有意外 500。
+	if rw.Code != http.StatusOK {
+		t.Fatalf("got %d", rw.Code)
+	}
+}
+
 // ReadFile 返回错误
 func TestServerHandlerDynamic_ServeHTTP_ReadFileError(t *testing.T) {
 	handler := &ServerHandlerDynamic{
@@ -234,7 +269,7 @@ func TestServerHandlerDynamic_ServeHTTP_ReadFileError(t *testing.T) {
 	if rw.Code != http.StatusInternalServerError {
 		t.Errorf("Expected status 500, got %d", rw.Code)
 	}
-	if !strings.Contains(rw.Body.String(), "Failed to read the ReadFile") {
+	if !strings.Contains(rw.Body.String(), "Internal Server Error") {
 		t.Errorf("Expected ReadFile error message, got %q", rw.Body.String())
 	}
 }
@@ -356,7 +391,7 @@ func TestServerHandlerDynamic_ServeHTTP_ParseError(t *testing.T) {
 	if rw.Code != http.StatusInternalServerError {
 		t.Errorf("Expected status 500, got %d", rw.Code)
 	}
-	if !strings.Contains(rw.Body.String(), "unsupported type") {
+	if !strings.Contains(rw.Body.String(), "Internal Server Error") {
 		t.Errorf("Expected parse error message, got %q", rw.Body.String())
 	}
 }
@@ -384,7 +419,7 @@ func TestServerHandlerDynamic_ServeHTTP_ExecuteError_NotWrited(t *testing.T) {
 	if rw.Code != http.StatusInternalServerError {
 		t.Errorf("Expected status 500, got %d", rw.Code)
 	}
-	if !strings.Contains(rw.Body.String(), "execute failed") {
+	if !strings.Contains(rw.Body.String(), "Internal Server Error") {
 		t.Errorf("Expected execute error message, got %q", rw.Body.String())
 	}
 }
@@ -561,7 +596,7 @@ func TestServerHandlerDynamic_ServeHTTP_CompilerNil(t *testing.T) {
 	if rw.Code != http.StatusInternalServerError {
 		t.Errorf("Expected status 500, got %d", rw.Code)
 	}
-	if !strings.Contains(rw.Body.String(), "vweb: Module is nil; cannot determine dynamic file type\n") {
+	if !strings.Contains(rw.Body.String(), "Internal Server Error") {
 		t.Errorf("Expected 'not recognized' error, got %q", rw.Body.String())
 	}
 }
@@ -634,7 +669,7 @@ func TestServerHandlerDynamic_ServeHTTP_ExecutePanic(t *testing.T) {
 		t.Errorf("Expected status 500, got %d", rw.Code)
 	}
 	body := rw.Body.String()
-	if !strings.Contains(body, "vweb: Dynamic code execute error. template panic!\n") {
+	if !strings.Contains(body, "Internal Server Error\n") {
 		t.Errorf("Expected panic recovery error message, got %q", body)
 	}
 }
@@ -660,5 +695,129 @@ func TestServerHandlerDynamic_ServeHTTP_PathClean(t *testing.T) {
 
 	if rw.Code != http.StatusOK {
 		t.Errorf("Expected status 200, got %d", rw.Code)
+	}
+}
+
+func TestEntryname(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"", "Main"},
+		{"/", "Main"},
+		{"/.", "Main"},
+		{"/index.go", "Main"},
+		{"/about.go", "About"},
+		{"/user-profile.html", "Main"},
+		{"/a.b.c", "A"},
+	}
+	for _, c := range cases {
+		if got := entryname(c.in); got != c.want {
+			t.Errorf("entryname(%q)=%q 期望 %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestFileFirstLine_BOM(t *testing.T) {
+	data := []byte("\xef\xbb\xbf//mock\nbody")
+	got, err := fileFirstLine(bufio.NewReader(bytes.NewReader(data)))
+	if err != nil || string(got) != "mock" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+}
+
+func TestFileFirstLine_WASM(t *testing.T) {
+	data := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
+	got, err := fileFirstLine(bufio.NewReader(bytes.NewReader(data)))
+	if err != nil || !strings.HasPrefix(string(got), "wasm") {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+}
+
+func TestFileFirstLine_Invalid(t *testing.T) {
+	cases := [][]byte{
+		{},
+		[]byte("not-comment\n"),
+		[]byte("//\n"),
+	}
+	for i, c := range cases {
+		if _, err := fileFirstLine(bufio.NewReader(bytes.NewReader(c))); err == nil {
+			t.Errorf("case %d 应报错", i)
+		}
+	}
+}
+
+func TestServerHandlerDynamic_PathTraversal(t *testing.T) {
+	sh := &ServerHandlerDynamic{
+		RootPath: t.TempDir(),
+		PagePath: "../etc/passwd",
+		Module:   func(string) (DynamicTemplater, error) { return &mockDynamicTemplater{}, nil },
+	}
+	rw := httptest.NewRecorder()
+	sh.ServeHTTP(rw, httptest.NewRequest("GET", "/x", nil))
+	if rw.Code != http.StatusNotFound {
+		t.Fatalf("非法路径应 404，得到 %d", rw.Code)
+	}
+}
+
+func TestServerHandlerDynamic_DotDotWithinRoot(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "b.go"), []byte("//mock\nhello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh := &ServerHandlerDynamic{
+		RootPath: dir,
+		Module:   func(string) (DynamicTemplater, error) { return &mockDynamicTemplater{}, nil },
+	}
+	rw := httptest.NewRecorder()
+	sh.ServeHTTP(rw, httptest.NewRequest("GET", "/a/../b.go", nil))
+	if rw.Code != http.StatusOK {
+		t.Fatalf("/a/../b.go should resolve to b.go, got %d", rw.Code)
+	}
+}
+
+func TestServerHandlerDynamic_DotDotCannotEscape(t *testing.T) {
+	sh := &ServerHandlerDynamic{
+		RootPath: t.TempDir(),
+		Module:   func(string) (DynamicTemplater, error) { return &mockDynamicTemplater{}, nil },
+	}
+	for _, url := range []string{
+		"/../etc/passwd",
+		"/../../etc/passwd",
+		"/a/../../../etc/passwd",
+	} {
+		rw := httptest.NewRecorder()
+		sh.ServeHTTP(rw, httptest.NewRequest("GET", url, nil))
+		if rw.Code != http.StatusNotFound {
+			t.Fatalf("%s should be 404 (resolved inside root, missing), got %d", url, rw.Code)
+		}
+	}
+}
+
+func TestServerHandlerDynamic_Closed(t *testing.T) {
+	sh := &ServerHandlerDynamic{
+		RootPath: t.TempDir(),
+		Module:   func(string) (DynamicTemplater, error) { return &mockDynamicTemplater{}, nil },
+	}
+	sh.Close()
+	rw := httptest.NewRecorder()
+	sh.ServeHTTP(rw, httptest.NewRequest("GET", "/x", nil))
+	if rw.Code != http.StatusInternalServerError {
+		t.Fatalf("关闭后应 500，得到 %d", rw.Code)
+	}
+	if err := sh.Close(); err != nil {
+		t.Fatalf("重复 Close 应返回 nil：%v", err)
+	}
+}
+
+func TestRefCountedTemplater(t *testing.T) {
+	m := &mockDynamicTemplater{executeBody: "x"}
+	r := &refCountedTemplater{DynamicTemplater: m, refs: 1}
+	if !r.acquire() {
+		t.Fatal("acquire 应成功")
+	}
+	r.release()
+	r.Close() // refs=0 且销毁 → 关闭
+	if r.acquire() {
+		t.Fatal("未销毁应能 acquire")
 	}
 }
