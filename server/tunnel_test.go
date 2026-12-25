@@ -212,7 +212,7 @@ func TestServeConnectTunnel(t *testing.T) {
 		t.Fatalf("newProxyClient: %v", err)
 	}
 	g.def.Store(&proxySet{byName: map[string]*proxyClient{"default": pc}})
-	g.connect.Store(&config.SiteConnect{Status: true, Allow: []string{"127.0.0.1"}, Proxy: "default"})
+	g.connect.Store(&[]config.SiteConnect{{Status: true, Allow: []string{"127.0.0.1"}, Proxy: "default"}})
 
 	srv := httptest.NewServer(http.HandlerFunc(g.serveHTTP))
 	defer srv.Close()
@@ -264,7 +264,7 @@ func TestServeConnectUnknownProxy(t *testing.T) {
 		t.Fatalf("newProxyClient: %v", err)
 	}
 	g.def.Store(&proxySet{byName: map[string]*proxyClient{"": pc}})
-	g.connect.Store(&config.SiteConnect{Status: true, Allow: []string{"127.0.0.1"}, Proxy: "ghost"})
+	g.connect.Store(&[]config.SiteConnect{{Status: true, Allow: []string{"127.0.0.1"}, Proxy: "ghost"}})
 
 	srv := httptest.NewServer(http.HandlerFunc(g.serveHTTP))
 	defer srv.Close()
@@ -295,7 +295,7 @@ func TestServeConnectDenied(t *testing.T) {
 	}
 	g.def.Store(&proxySet{byName: map[string]*proxyClient{"default": pc}})
 	// Status 开启但白名单为空：默认全部拒绝（避免成为开放代理）。
-	g.connect.Store(&config.SiteConnect{Status: true})
+	g.connect.Store(&[]config.SiteConnect{{Status: true}})
 
 	srv := httptest.NewServer(http.HandlerFunc(g.serveHTTP))
 	defer srv.Close()
@@ -312,6 +312,68 @@ func TestServeConnectDenied(t *testing.T) {
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	if code := readTunnelHead(t, bufio.NewReader(conn)); code != http.StatusForbidden {
 		t.Errorf("code = %d, 期望 403", code)
+	}
+}
+
+// CONNECT 网关：客户端 IP 准入（ClientAllow/ClientDeny）与目标准入是两条独立的链。
+func TestServeConnectClientRule(t *testing.T) {
+	g := NewGroup()
+	defer g.Close()
+
+	call := func(remoteAddr string) *httptest.ResponseRecorder {
+		r := &http.Request{
+			Method:     http.MethodConnect,
+			Host:       "example.com:443",
+			URL:        &url.URL{},
+			RemoteAddr: remoteAddr,
+			Header:     http.Header{},
+		}
+		rr := httptest.NewRecorder()
+		g.serveHTTP(rr, r)
+		return rr
+	}
+
+	// 目标全放行、客户端仅限内网：命中的客户端应走到拨号阶段，
+	// Proxy 名 "ghost" 未配置 → 502（而不是 403），可用于区分是哪条链拒绝。
+	g.connect.Store(&[]config.SiteConnect{{
+		Status:      true,
+		Proxy:       "ghost",
+		Allow:       []string{"*"},
+		ClientAllow: []string{"10.0.0.0/8", "192.168.*.*"},
+	}})
+	if rr := call("10.1.2.3:5555"); rr.Code != http.StatusBadGateway {
+		t.Fatalf("内网客户端 code = %d, 期望 502（说明已通过客户端准入）", rr.Code)
+	}
+	if rr := call("192.168.9.9:5555"); rr.Code != http.StatusBadGateway {
+		t.Fatalf("通配符命中的客户端 code = %d, 期望 502", rr.Code)
+	}
+	rr := call("203.0.113.9:5555")
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("外部客户端 code = %d, 期望 403", rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), "client not allowed") {
+		t.Fatalf("403 响应应说明客户端被拒, got: %q", rr.Body.String())
+	}
+
+	// 配置可信代理头后，按头里的客户端 IP 判定（而不是 RemoteAddr）。
+	g.connect.Store(&[]config.SiteConnect{{
+		Status:         true,
+		Proxy:          "ghost",
+		Allow:          []string{"*"},
+		ClientDeny:     []string{"203.0.113.0/24"},
+		ClientIPHeader: []string{"CF-Connecting-IP"},
+	}})
+	r := &http.Request{
+		Method:     http.MethodConnect,
+		Host:       "example.com:443",
+		URL:        &url.URL{},
+		RemoteAddr: "127.0.0.1:5555",
+		Header:     http.Header{"Cf-Connecting-Ip": []string{"203.0.113.7"}},
+	}
+	rrr := httptest.NewRecorder()
+	g.serveHTTP(rrr, r)
+	if rrr.Code != http.StatusForbidden {
+		t.Fatalf("被 ClientDeny 命中的客户端 code = %d, 期望 403", rrr.Code)
 	}
 }
 

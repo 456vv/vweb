@@ -68,7 +68,7 @@ func newDrainTunnel(t *testing.T, shutdownConn bool) (*Group, *vweb.Site, *tunne
 		t.Fatal(err)
 	}
 	g.def.Store(&proxySet{byName: map[string]*proxyClient{"default": pc}})
-	g.connect.Store(&config.SiteConnect{Status: true, Allow: []string{"127.0.0.1"}, Proxy: "default"})
+	g.connect.Store(&[]config.SiteConnect{{Status: true, Allow: []string{"127.0.0.1"}, Proxy: "default"}})
 
 	// 站点与会话：用于观察“关闭时是否提前释放会话”。
 	site := g.sitePool.NewSite("A")
@@ -76,7 +76,7 @@ func newDrainTunnel(t *testing.T, shutdownConn bool) (*Group, *vweb.Site, *tunne
 		ss.Name = "VID"
 		ss.Expired = 0
 	})
-	site.Sessions().New().Set("user", 42)
+	site.Sessions().Set("tok", new(vweb.Session)).Set("user", 42)
 
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

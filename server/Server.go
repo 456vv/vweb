@@ -760,7 +760,7 @@ type Group struct {
 
 	// connect 是 Group 级 CONNECT 网关配置（来自 Sites.Public.Connect）。
 	// CONNECT 的 Host 是隧道目标，无法按站点选路，只能组级统一控制。
-	connect atomic.Pointer[config.SiteConnect]
+	connect atomic.Pointer[[]config.SiteConnect]
 }
 
 func NewGroup() *Group {
@@ -838,35 +838,52 @@ func (T *Group) SiteMan() *vweb.SiteMan {
 //
 // 目标只来自请求行的 authority（r.Host），并用 Sites.Public.Connect 的
 // Allow/Deny 白名单校验；空白名单等于全部拒绝，避免成为开放代理。
-func (T *Group) serveConnect(rw http.ResponseWriter, r *http.Request, cc *config.SiteConnect) {
+func (T *Group) serveConnect(rw http.ResponseWriter, r *http.Request, siteConnect []config.SiteConnect) {
 	hostport, ok := proxyTunnelAuthority(r.Host)
 	if !ok {
 		T.errorf("server: CONNECT 目标无效 %q\n", r.Host)
 		http.Error(rw, "invalid CONNECT target", http.StatusBadRequest)
 		return
 	}
-	if !cc.AllowTarget(hostport) {
-		http.Error(rw, "CONNECT target not allowed", http.StatusForbidden)
+
+	var clientOK bool // 是否有任一条目放行了该客户端（用于区分 403 的原因）
+	for _, cc := range siteConnect {
+		// 客户端准入先判：本条目放不放这个客户端（ClientAllow/ClientDeny）。
+		if !cc.AllowClient(cc.ClientIP(r)) {
+			continue
+		}
+		clientOK = true
+		// 再判目标准入（Allow/Deny）：多个条目取并集，任一条目同时放行就建隧道。
+		if !cc.AllowTarget(hostport) {
+			continue
+		}
+
+		// 严格按 Connect.Proxy 指定名查找，不回落到隐式默认出口：未知名回落到默认
+		// （默认客户端是直连拨号器）等于策略旁路。名字合法性已在配置加载期校验过，
+		// 这里只做兜底防御（热重载竞态下旧集合可能短暂缺条目）。
+		set := T.def.Load()
+		if set == nil {
+			http.Error(rw, "no tunnel client", http.StatusBadGateway)
+			return
+		}
+		pc := set.resolve(cc.Proxy)
+		if pc == nil {
+			http.Error(rw, "no tunnel client", http.StatusBadGateway)
+			return
+		}
+
+		if err := pc.tunnel(rw, r, hostport, nil); err != nil {
+			T.errorf("server: CONNECT 隧道 %s 失败：%v\n", hostport, err)
+		}
 		return
 	}
 
-	// 严格按 Connect.Proxy 指定名查找，不回落到隐式默认出口：未知名回落到默认
-	// （默认客户端是直连拨号器）等于策略旁路。名字合法性已在配置加载期校验过，
-	// 这里只做兜底防御（热重载竞态下旧集合可能短暂缺条目）。
-	set := T.def.Load()
-	if set == nil {
-		http.Error(rw, "no tunnel client", http.StatusBadGateway)
+	if !clientOK {
+		T.errorf("server: CONNECT 客户端 %s 不在放行范围（目标 %q）\n", r.RemoteAddr, hostport)
+		http.Error(rw, "CONNECT client not allowed", http.StatusForbidden)
 		return
 	}
-	pc := set.resolve(cc.Proxy)
-	if pc == nil {
-		http.Error(rw, "no tunnel client", http.StatusBadGateway)
-		return
-	}
-
-	if err := pc.tunnel(rw, r, hostport, nil); err != nil {
-		T.errorf("server: CONNECT 隧道 %s 失败：%v\n", hostport, err)
-	}
+	http.Error(rw, "CONNECT target not allowed", http.StatusForbidden)
 }
 
 // serveHTTP 处理HTTP
@@ -887,9 +904,9 @@ func (T *Group) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 	// 按 Host 选站必然失败，所以必须在站点查找之前分流。
 	if r.Method == http.MethodConnect {
 		if r.URL.Path == "" {
-			connect := T.connect.Load()
-			if connect != nil && connect.Status {
-				T.serveConnect(rw, r, connect)
+			connects := T.connect.Load()
+			if connects != nil {
+				T.serveConnect(rw, r, *connects)
 				return
 			}
 			http.Error(rw, "CONNECT not supported", http.StatusNotImplemented)
@@ -1944,17 +1961,19 @@ func (T *Group) UpdateConfig(conf *config.Config) error {
 func (T *Group) updateConfigLocked(conf *config.Config) error {
 	// CONNECT 规则先校验再上线：非法规则（如 Deny 里的 CIDR typo、Allow 里未定义的
 	// 写法）会静默失效造成 fail-open / 意外全拒，必须在加载期拒绝本次更新并保留旧配置。
-	if err := conf.Sites.Public.Connect.Validate(); err != nil {
-		return fmt.Errorf("server: Sites.Public.Connect 配置非法: %w", err)
-	}
-	// CONNECT 网关不允许隐式默认出口：Connect.Proxy 引用名必须在 Sites.Public.Proxy 中
+	// 网关不允许隐式默认出口：Connect.Proxy 引用名必须在 Sites.Public.Proxy 中
 	// 显式配置。隐式默认客户端是直连拨号器，且 byName["default"]
 	// 恒被自动注入，运行期永远查得到、永不报错——放行到运行期等于流量静默绕过白名单
 	// 出口代理，所以必须在加载期拒绝本次更新并保留旧配置。
-	if conf.Sites.Public.Connect.Status {
-		name := strings.TrimSpace(conf.Sites.Public.Connect.Proxy)
-		if !proxyNameConfigured(conf.Sites.Public.Proxy, name) {
-			return fmt.Errorf("server: Sites.Public.Connect.Proxy %q 未在 Sites.Public.Proxy 中显式配置（CONNECT 网关不使用隐式默认出口），已拒绝更新", name)
+	for _, c := range conf.Sites.Public.Connect {
+		if c.Status {
+			if err := c.Validate(); err != nil {
+				return fmt.Errorf("server: Sites.Public.Connect 配置非法: %w", err)
+			}
+			name := strings.TrimSpace(c.Proxy)
+			if !proxyNameConfigured(conf.Sites.Public.Proxy, name) {
+				return fmt.Errorf("server: Sites.Public.Connect.Proxy %q 未在 Sites.Public.Proxy 中显式配置（CONNECT 网关不使用隐式默认出口），已拒绝更新", name)
+			}
 		}
 	}
 

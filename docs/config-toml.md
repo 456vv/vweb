@@ -204,7 +204,7 @@ Path = ["^/healthz$"]
 RePath = "/healthz.html"
 End = true
 
-[Sites.Public.Connect]
+[[Sites.Public.Connect]]
 Status = false
 Proxy = "default"            # 必须是 Sites.Public.Proxy 里显式存在的名字
 Allow = ["*:443", "*.example.com", "10.0.0.0/8"]

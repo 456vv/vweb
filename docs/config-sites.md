@@ -12,7 +12,7 @@ Sites
 │   ├── Forward  map[string]SiteForwards
 │   ├── Proxy    map[string]SiteProxy
 │   ├── Plugin   { RPC, HTTP: map[string]SitePlugin }
-│   └── Connect  SiteConnect                ← 组级 CONNECT 网关
+│   └── Connect  []SiteConnect             ← 组级 CONNECT 网关
 └── Site []Site                             ← 站点
 ```
 
@@ -383,22 +383,32 @@ Cookie 属性固定为 `HttpOnly` + `SameSite=Lax`，HTTPS 请求下自动加 `S
 把 vweb 当成 **HTTP CONNECT 隧道网关**（例如给浏览器做代理出口）。
 
 ```json
-"Connect": {
+"Connect": [{
   "Status": true,
   "Proxy": "exit",
   "Allow": ["*:443", "*.example.com", "10.0.0.0/8"],
-  "Deny": ["169.254.169.254:80"]
-}
+  "Deny": ["169.254.169.254:80"],
+  "ClientAllow": ["10.0.0.0/8", "192.168.*.*"],
+  "ClientDeny": ["10.1.2.3"],
+  "ClientIPHeader": ["CF-Connecting-IP"]
+}]
 ```
 
 | 字段 | 类型 | 默认 | 说明与注意 |
 | --- | --- | --- | --- |
 | `Status` | bool | **`false`** | `false` 时所有 `CONNECT` 返回 `501 CONNECT not supported`。 |
 | `Proxy` | string | `""` | 用于拨号的**公共** `Proxy` 条目名。**必须在 `Sites.Public.Proxy` 中显式配置同名的条目**（写空会被当成查找名为 `""` 的条目 → 加载期直接报错）。不提供“隐式默认出口”，避免绕过白名单。 |
-| `Allow` | []string | 空 = **全部拒绝** | 白名单。空数组不是“放行”，而是“谁都不许”。 |
-| `Deny` | []string | 空 | 黑名单，**优先于 `Allow`**。 |
+| `Allow` | []string | 空 = **全部拒绝** | **目标**白名单。空数组不是“放行”，而是“谁都不许”。 |
+| `Deny` | []string | 空 | **目标**黑名单，**优先于 `Allow`**。 |
+| `ClientAllow` | []string | 空 = **不限制** | **客户端 IP** 白名单。注意与 `Allow` 相反：空 = 放行所有来源。非空时来源必须在其中。 |
+| `ClientDeny` | []string | 空 | **客户端 IP** 黑名单，**优先于 `ClientAllow`**。 |
+| `ClientIPHeader` | []string | 空 = 只看 `RemoteAddr` | 可选。按顺序从这些请求头取真实客户端 IP（如 `CF-Connecting-IP`、`X-Real-IP`、`X-Forwarded-For`），多段列表取**最靠后**一段。**请求头可被伪造**：只有在本服务前面确实有会覆盖该头的可信代理时才配置，否则客户端能伪造它绕过客户端规则。 |
 
-### 规则语法（加载期校验，非法即拒绝整份配置）
+**两条链是独立的**：`ClientAllow/ClientDeny` 决定“**谁能来连**”，`Allow/Deny` 决定“**可以去哪里**”，
+两者都放行才建隧道。被客户端规则拒绝时返回 `403 CONNECT client not allowed`（日志里会记来源地址），
+被目标规则拒绝时返回 `403 CONNECT target not allowed`。
+
+### 目标规则语法（加载期校验，非法即拒绝整份配置）
 
 | 写法 | 含义 |
 | --- | --- |
@@ -413,6 +423,23 @@ Cookie 属性固定为 `HttpOnly` + `SameSite=Lax`，HTTPS 请求下自动加 `S
 > 带上 `:443` 会让整份配置在加载期被拒绝：
 > `SiteConnect 规则 "*.example.com:443" 非法: 通配子域后缀无效: ".example.com:443"`。
 > 需要“只放行 443”时写成两条：`*.example.com` + 依赖 `Deny` 收口，或用 `*:443` 配合 `Deny` 排除其它主机。
+
+### 客户端 IP 规则语法（`ClientAllow`/`ClientDeny`，同样加载期校验）
+
+| 写法 | 含义 |
+| --- | --- |
+| `*` | 任意来源（等价于不限制） |
+| `127.0.0.1` / `::1` / `[::1]` | 单个 IP 字面量 |
+| `10.0.0.0/8` / `2001:db8::/32` | CIDR 前缀（IPv4/IPv6，地址族不跨用） |
+| `10.0.0.0/255.0.0.0` / `2001:db8::/ffff:ffff::` | 点分 / 十六进制**掩码**写法（掩码必须连续） |
+| `192.168.*.*` / `10.*.*.*` / `192.168.1.*` | **通配符**，必须写满 IPv4 四段，每段为 `*` 或 0-255 |
+| `10.0.0.1-10.0.0.50` | **区间**，两端必须同族且起点不大于终点 |
+
+- 端口只出现在 `RemoteAddr` 里，规则**不写端口**（写 `10.0.0.1:443` 会被判为非法规则）。
+- 客户端 IP 默认取自连接的对端地址（`RemoteAddr`）；只有在 `ClientIPHeader` 中显式声明时，
+  才改从请求头取值（`X-Forwarded-For` 这类多段头取最靠后的一段）。
+- 配了客户端规则但取不到客户端 IP（如空 `RemoteAddr`）时按**拒绝**处理（fail-closed）。
+- 报错样例：`SiteConnect 客户端规则 "192.168.*" 非法: 通配符需写满 IPv4 四段（如 192.168.*.*）: "192.168.*"`。
 
 > `CONNECT` 的 `Host` 是隧道目标而非 vhost，因此该配置挂在**公共层**，无法按站点区分。
 > 隧道内的字节流不透传 HTTP，`Proxy.MaxBodySize`、`Header`、`ErrorPage` 等都不适用；只有 `Proxy.DialTimeout`/`DataTimeout`/`HalfCloseTimeout`/`ProxyURL` 生效。

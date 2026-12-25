@@ -190,10 +190,13 @@ Sites:
             End: true
 
     Connect:
-      Status: false
-      Proxy: default          # 必须是 Sites.Public.Proxy 里显式存在的名字
-      Allow: ["*:443", "*.example.com", "10.0.0.0/8"]
-      Deny: ["169.254.169.254:80"]
+      - Status: false
+        Proxy: default          # 必须是 Sites.Public.Proxy 里显式存在的名字
+        Allow: ["*:443", "*.example.com", "10.0.0.0/8"]
+        Deny: ["169.254.169.254:80"]
+        ClientAllow: ["10.0.0.0/8", "192.168.*.*"]   # 客户端来源白名单，空=不限制
+        ClientDeny: ["10.1.2.3"]                     # 客户端来源黑名单，优先于 ClientAllow
+        ClientIPHeader: ["X-Forwarded-For"]          # 可选：仅在前有可信代理时配置
 
   Site:
     - Status: true

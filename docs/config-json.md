@@ -219,12 +219,15 @@ JSON 不支持注释（`encoding/json` 会直接报错），所以本页只给�
         }
       },
 
-      "Connect": {
+      "Connect": [{
         "Status": false,
         "Proxy": "default",
         "Allow": ["*:443", "*.example.com", "10.0.0.0/8"],
-        "Deny": ["169.254.169.254:80"]
-      }
+        "Deny": ["169.254.169.254:80"],
+        "ClientAllow": ["10.0.0.0/8", "192.168.*.*"],
+        "ClientDeny": ["10.1.2.3"],
+        "ClientIPHeader": ["X-Forwarded-For"]
+      }]
     },
 
     "Site": [

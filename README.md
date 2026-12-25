@@ -409,12 +409,15 @@ http.ListenAndServe(":8080", p)
   "Sites": {
     "Public": {
       "Proxy": { "exit": { "ProxyURL": "http://user:pass@10.0.0.1:3128" } },
-      "Connect": {
+      "Connect": [{
         "Status": true,
         "Proxy": "exit",
         "Allow": ["*:443", "*.example.com", "10.0.0.0/8"],
-        "Deny": ["169.254.169.254:80"]
-      }
+        "Deny": ["169.254.169.254:80"],
+        "ClientAllow": ["10.0.0.0/8", "192.168.*.*"],
+        "ClientDeny": ["10.1.2.3"],
+        "ClientIPHeader": ["CF-Connecting-IP"]
+      }]
     }
   }
 }
@@ -422,6 +425,11 @@ http.ListenAndServe(":8080", p)
 
 - `Proxy` 必须**显式**指向 `Sites.Public.Proxy` 中已存在的名字（不提供隐式默认出口，避免绕过白名单）。
 - `Allow` 为空 = **全部拒绝**；`Deny` 优先于 `Allow`。
+- `ClientAllow/ClientDeny` 是**客户端来源**规则（谁能来连），与 `Allow/Deny`（能去哪里）两条链独立；
+  与目标白名单相反，`ClientAllow` 为空 = **不限制**。
+- 客户端规则支持 `*`、裸 IP、CIDR（`10.0.0.0/8`）、掩码（`10.0.0.0/255.0.0.0`）、
+  通配符（`192.168.*.*`）、区间（`10.0.0.1-10.0.0.50`），加载期校验。
+- `ClientIPHeader` 仅在本服务前面有**可信代理**（会覆盖该头）时配置，否则客户端可伪造绕过规则。
 - 规则语法在**加载期**校验，非法规则导致整份配置被拒绝（避免 `Deny` 的 typo 变成 fail-open）。
 - **通配子域不能带端口**：`*.example.com` ✅；`*.example.com:443` ❌（整份配置被拒）。
 - `CONNECT` 的 Host 是隧道目标而非 vhost，所以只能配置在公共层（无法按站点区分）。

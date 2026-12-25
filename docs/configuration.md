@@ -100,7 +100,7 @@ Sites
 │   ├── Forward  map[string]SiteForwards
 │   ├── Proxy    map[string]SiteProxy
 │   ├── Plugin   { RPC: map[string]SitePlugin, HTTP: map[string]SitePlugin }
-│   └── Connect  SiteConnect            ← 组级 CONNECT 隧道网关（无引用名，直接生效）
+│   └── Connect  []SiteConnect          ← 组级 CONNECT 隧道网关（无引用名，直接生效）
 └── Site []Site                          ← 站点列表
 ```
 
@@ -203,6 +203,7 @@ Sites.Public.Connect.Proxy ──▶ Sites.Public.Proxy[名字]（必须显式�
 | `SiteProxy.ErrorPageEnabled` | `false` = 失败时**不**用站点错误页（回纯文本） |
 | `SiteProxy.ForceAttemptHTTP2` | `false`；但配了 `Protocols` 时以 `Protocols` 为准 |
 | `SiteConnect.Status` | `false` = 拒绝所有 `CONNECT` |
+| `SiteConnect.ClientAllow` / `ClientDeny` | 空 = **不限制**客户端来源（与目标 `Allow` 的“空即全拒”相反） |
 
 ---
 
@@ -234,6 +235,7 @@ err = group.UpdateConfig(&conf)               // 直接生效（不比较 mtime�
 | --- | --- |
 | `Identity` 为空 / 重复 | `配置中出现站点惟一名(Identity)为 "", 需要设定一个名称。` |
 | `Connect.Allow/Deny` 规则语法 | `SiteConnect 规则 "10.0.0.0/33" 非法: CIDR 无效…` |
+| `Connect.ClientAllow/ClientDeny` 规则语法 | `SiteConnect 客户端规则 "192.168.*" 非法: 通配符需写满 IPv4 四段（如 192.168.*.*）…` |
 | `Connect.Status=true` 但 `Connect.Proxy` 未在 `Sites.Public.Proxy` 中显式配置 | `Sites.Public.Connect.Proxy "v4" 未在 Sites.Public.Proxy 中显式配置…` |
 | `Site` TLS 证书加载失败 / 配了证书但一张都没成功 | `解析服务端证书发生错误（CS.TLS.RootCAs）…` |
 | `LocalAddr` 无法解析 | `ConfigSitePlugin.LocalAddr 地址无法解析(...)` |
