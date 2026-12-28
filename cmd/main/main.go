@@ -130,7 +130,7 @@ func main() {
 
 	if err := watcher.Monitor(filepath.Dir(*fConfigFile), func(e fsnotify.Event) {
 		// fsnotify.Op 是位掩码，Write|Chmod 等组合值不是独立 case。
-		if e.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) == 0 {
+		if e.Op&(fsnotify.Create|fsnotify.Write) == 0 {
 			return
 		}
 		name := filepath.Base(e.Name)
@@ -144,14 +144,14 @@ func main() {
 	}
 
 	if err := watcher.Monitor(filepath.Clean(*fAllowCertHost), func(event fsnotify.Event) {
-		// 修改原因：与配置监视相同，按位判断实际发生的事件。
-		// 这不解决 HostPolicy 字段本身的并发替换问题。
 		if event.Op&(fsnotify.Create|fsnotify.Write) == 0 {
 			return
 		}
 		if err := loadAutoCertHostPolicy(&hostPolicy, event.Name); err != nil {
 			nlog.Printf("重新加载自动证书允许文件失败：%v\n", err)
+			return
 		}
+		nlog.Printf("加载自动证书允许文件失成功: %s\n", event.Name)
 	}); err != nil {
 		nlog.Printf("监视证书白名单出现错误：%v\n", err)
 	}

@@ -846,15 +846,20 @@ func (T *Group) serveConnect(rw http.ResponseWriter, r *http.Request, siteConnec
 		return
 	}
 
-	var clientOK bool // 是否有任一条目放行了该客户端（用于区分 403 的原因）
+	var errTyp int
 	for _, cc := range siteConnect {
-		// 客户端准入先判：本条目放不放这个客户端（ClientAllow/ClientDeny）。
-		if !cc.AllowClient(cc.ClientIP(r)) {
+		if !cc.Status {
+			errTyp = 1
 			continue
 		}
-		clientOK = true
+		// 客户端准入先判：本条目放不放这个客户端（ClientAllow/ClientDeny）。
+		if !cc.AllowClient(cc.ClientIP(r)) {
+			errTyp = 2
+			continue
+		}
 		// 再判目标准入（Allow/Deny）：多个条目取并集，任一条目同时放行就建隧道。
 		if !cc.AllowTarget(hostport) {
+			errTyp = 3
 			continue
 		}
 
@@ -863,27 +868,37 @@ func (T *Group) serveConnect(rw http.ResponseWriter, r *http.Request, siteConnec
 		// 这里只做兜底防御（热重载竞态下旧集合可能短暂缺条目）。
 		set := T.def.Load()
 		if set == nil {
+			T.errorf("server: 开发者没有设置默认代理服务器，无法建立 CONNECT 隧道")
 			http.Error(rw, "no tunnel client", http.StatusBadGateway)
 			return
 		}
 		pc := set.resolve(cc.Proxy)
 		if pc == nil {
+			T.errorf("server: 没有设置指定(%q)代理，请在 config.Sites.Public.Proxy 中设置代理服务器名\n", cc.Proxy)
 			http.Error(rw, "no tunnel client", http.StatusBadGateway)
 			return
 		}
 
 		if err := pc.tunnel(rw, r, hostport, nil); err != nil {
-			T.errorf("server: CONNECT 隧道 %s 失败：%v\n", hostport, err)
+			T.errorf("server: CONNECT 隧道(%q)连接到(%q)代码失败：%v\n", hostport, cc.Proxy, err)
 		}
 		return
 	}
-
-	if !clientOK {
-		T.errorf("server: CONNECT 客户端 %s 不在放行范围（目标 %q）\n", r.RemoteAddr, hostport)
+	switch errTyp {
+	case 1:
+		http.Error(rw, "CONNECT rule not enable", http.StatusForbidden)
+		return
+	case 2:
+		T.errorf("server: CONNECT 客户端(%s) -> 目标(%q) 所有规则设置禁止客户端 \n", r.RemoteAddr, hostport)
 		http.Error(rw, "CONNECT client not allowed", http.StatusForbidden)
 		return
+	case 3:
+		T.errorf("server: CONNECT 客户端(%s) -> 目标(%q) 所有规则设置禁止目标地址 \n", r.RemoteAddr, hostport)
+		http.Error(rw, "CONNECT target not allowed", http.StatusForbidden)
+		return
 	}
-	http.Error(rw, "CONNECT target not allowed", http.StatusForbidden)
+
+	http.Error(rw, "CONNECT not support", http.StatusForbidden)
 }
 
 // serveHTTP 处理HTTP

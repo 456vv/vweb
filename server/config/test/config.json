@@ -6,10 +6,8 @@
 					"Deadline":10000,
 					"WriteDeadline":10000,
 					"ReadDeadline":10000,
-					"KeepAlive":true,
 					"KeepAlivePeriod":60000,
 					"Linger":0,
-					"NoDelay":true,
 					"ReadBuffer":4096,
 					"WriteBuffer":4096
 				}
@@ -21,7 +19,6 @@
                     "ReadHeaderTimeout":5000,
                     "IdleTimeout":600000,
 					"MaxHeaderBytes":0,
-					"KeepAlivesEnabled":true,
 					"ShutdownConn":	true
                 },
 				"B":{
@@ -30,17 +27,13 @@
                     "ReadHeaderTimeout":5000,
                     "IdleTimeout":600000,
 					"MaxHeaderBytes":0,
-					"KeepAlivesEnabled":true,
 					"ShutdownConn":	true,
 					"TLS":{
 					    "ClientCAs":[],
 						"RootCAs":[],
 						"NextProtos":["http/1.1","h2"],
 						"CipherSuites":[],
-						"PreferServerCipherSuites":true,
 						"SessionTicketsDisabled":false,
-                        "SessionTicketKey":[],
-						"SetSessionTicketKeys":[],
                         "DynamicRecordSizingDisabled":false,
 						"MinVersion":771,
 						"MaxVersion":771
@@ -65,9 +58,7 @@
 						}],
 						"NextProtos":[],
 						"CipherSuites":[],
-						"PreferServerCipherSuites":true,
 						"SessionTicketsDisabled":false,
-						"SessionTicketKey":[],
 						"MinVersion":771,
 						"MaxVersion":772
 					}
@@ -93,8 +84,7 @@
 					"Name":"BWID",
 					"Expired":1200000,
 					"Size":128,
-					"Salt":"fjasdfjpoiqrj943j9vn43ny",
-					"ActivationID":false
+					"Salt":"fjasdfjpoiqrj943j9vn43ny"
 				}
 			},
 			"Header":{
@@ -119,7 +109,6 @@
 						"Timeout":10000,
 						"KeepAlive":1800000,
 						"FallbackDelay":300,
-						"DualStack":true,
 						"IdeConn":100,
 						"MaxConn":100,
 						"Addr":"127.0.0.1:9000",
@@ -135,7 +124,6 @@
 						"Timeout":5000,
 						"KeepAlive":60000,
 						"FallbackDelay":300,
-						"DualStack":true,
 						"TLSHandshakeTimeout":0,
 						"DisableKeepAlives":false,
 						"DisableCompression":false,
