@@ -616,8 +616,14 @@ type Site struct {
 type SiteConnect struct {
 	Status bool     `yaml:"Status"` // 是否接受客户端 CONNECT（默认关闭）
 	Proxy  string   `yaml:"Proxy"`  // 使用哪个公共 Proxy 条目，空=default（default 必须在 Sites.Public.Proxy 显式配置）
-	Allow  []string `yaml:"Allow"`  // 白名单：* 或 *.*（任意主机）、*:port（任意主机指定端口）、host、host:port、*.example.com、CIDR、IP；空=全部拒绝
-	Deny   []string `yaml:"Deny"`   // 黑名单，优先于 Allow
+	Allow  []string `yaml:"Allow"`  // 目标白名单：* 或 *.*（任意主机）、*:port（任意主机指定端口）、host、host:port、*.example.com、CIDR、IP；空=全部拒绝
+	Deny   []string `yaml:"Deny"`   // 目标黑名单，优先于 Allow
+
+	// 以下三项是“客户端准入”，与上面的 Allow/Deny（隧道目标）是两条独立的链：
+	// 客户端规则决定“谁能来连”，目标规则决定“可以去哪里”，两者都通过才建隧道。
+	ClientAllow    []string `yaml:"ClientAllow"`    // 客户端 IP 白名单：*、CIDR、掩码、通配符、区间、IP；空=不限制
+	ClientDeny     []string `yaml:"ClientDeny"`     // 客户端 IP 黑名单，优先于 ClientAllow；空=不拒绝
+	ClientIPHeader []string `yaml:"ClientIPHeader"` // 可选：从这些请求头（如 CF-Connecting-IP、X-Real-IP）取真实客户端 IP，仅在前面有可信代理时配置
 }
 
 // AllowTarget 判断 host:port 是否允许建立隧道；未启用时一律拒绝。
@@ -705,6 +711,18 @@ func (T *SiteConnect) Validate() error {
 			}
 		}
 	}
+	for _, list := range [2][]string{T.ClientAllow, T.ClientDeny} {
+		for _, rule := range list {
+			if err := validClientRule(rule); err != nil {
+				return fmt.Errorf("SiteConnect 客户端规则 %q 非法: %w", rule, err)
+			}
+		}
+	}
+	for _, name := range T.ClientIPHeader {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("SiteConnect.ClientIPHeader 含空请求头名")
+		}
+	}
 	return nil
 }
 
@@ -775,7 +793,289 @@ func validHostname(host string) bool {
 	return true
 }
 
-// SitePublic 公共站点配置
+// ---------------------------------------------------------------------------
+// 客户端 IP 准入（谁能来连）
+//
+// 与 Allow/Deny（隧道目标）是两条独立的链：
+//   - Allow/Deny：决定“可以去哪里”，空白名单 = 全部拒绝（避免变成开放代理）；
+//   - ClientAllow/ClientDeny：决定“谁能来连”，空白名单 = 不限制（保持历史行为）。
+// 两条链都放行才建立隧道；同一条目内 ClientDeny 优先于 ClientAllow。
+// ---------------------------------------------------------------------------
+
+// ClientIP 取请求的客户端 IP（纯 IP 文本：无端口、无方括号、无 IPv6 zone）。
+//
+// 默认只信任 r.RemoteAddr。配置了 ClientIPHeader（如 "CF-Connecting-IP"、
+// "X-Real-IP"、"X-Forwarded-For"）时按顺序逐个请求头取值，多段列表取最靠后
+// 的一段（离本服务最近的那一跳）。
+//
+// 安全提示：请求头由客户端可写，只有在本服务前面确实存在会覆盖该头的可信代理时
+// 才配置，否则客户端能伪造它绕过 ClientDeny/ClientAllow。取不到时返回空串。
+func (T *SiteConnect) ClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if T != nil {
+		for _, name := range T.ClientIPHeader {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			if ip := lastHeaderIP(r.Header.Get(name)); ip != nil {
+				return ip.String()
+			}
+		}
+	}
+	ip := parseClientIP(r.RemoteAddr)
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
+}
+
+// AllowClient 判断客户端地址是否允许接入。
+//
+// addr 可以是 RemoteAddr 原文（"1.2.3.4:5678"、"[::1]:99"）、裸 IP 或空串。
+// 语义：
+//   - ClientDeny 命中 → 拒绝；
+//   - ClientAllow 为空 → 放行（不限制）；非空时必须在其中；
+//   - 两个列表都为空 → 放行（未配置客户端规则）；
+//   - 配了规则但 addr 解析不出 IP → 拒绝（fail-closed，不放行未知来源）。
+func (T *SiteConnect) AllowClient(addr string) bool {
+	if T == nil {
+		return true
+	}
+	if len(T.ClientAllow) == 0 && len(T.ClientDeny) == 0 {
+		return true
+	}
+	ip := parseClientIP(addr)
+	if ip == nil {
+		return false
+	}
+	for _, rule := range T.ClientDeny {
+		if clientRuleMatch(rule, ip) {
+			return false
+		}
+	}
+	if len(T.ClientAllow) == 0 {
+		return true
+	}
+	for _, rule := range T.ClientAllow {
+		if clientRuleMatch(rule, ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseClientIP 解析客户端地址（RemoteAddr 形态），容忍 host:port、"[]" 包裹与 zone。
+func parseClientIP(s string) net.IP {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	return parseRuleIP(s)
+}
+
+// parseRuleIP 解析规则里的 IP 字面量（不含端口），容忍 "[]" 包裹与 IPv6 zone。
+func parseRuleIP(s string) net.IP {
+	s = strings.TrimSpace(s)
+	s = strings.Trim(s, "[]")
+	if i := strings.IndexByte(s, '%'); i >= 0 {
+		s = s[:i]
+	}
+	return net.ParseIP(s)
+}
+
+// lastHeaderIP 从 "a, b, c" 这类代理头里取最后一个可解析的 IP（最靠近本服务的一跳）。
+func lastHeaderIP(v string) net.IP {
+	if v == "" {
+		return nil
+	}
+	parts := strings.Split(v, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if ip := parseClientIP(parts[i]); ip != nil {
+			return ip
+		}
+	}
+	return nil
+}
+
+// clientRuleMatch 匹配单条客户端 IP 规则（大小写、首尾空白不敏感）。
+//
+// 支持：*（任意地址）、CIDR（10.0.0.0/8、2001:db8::/32）、点分/十六进制掩码
+// （10.0.0.0/255.0.0.0、2001:db8::/ffff:ffff::）、通配符（192.168.*.*、10.*.*.*）、
+// 区间（10.0.0.1-10.0.0.50）、裸 IP（127.0.0.1、::1、[::1]）。
+func clientRuleMatch(rule string, ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	rule = strings.ToLower(strings.TrimSpace(rule))
+	switch {
+	case rule == "":
+		return false
+	case rule == "*":
+		return true
+	case strings.Contains(rule, "/"): // CIDR 或掩码
+		return clientMatchMask(rule, ip)
+	case strings.Contains(rule, "-"): // 区间（IPv6 字面量里没有 '-'，不会误判）
+		return clientMatchRange(rule, ip)
+	case strings.Contains(rule, "*"): // 通配符（仅 IPv4 四段）
+		return clientMatchWildcard(rule, ip)
+	default: // 裸 IP
+		if r := parseRuleIP(rule); r != nil {
+			return r.Equal(ip)
+		}
+		return false
+	}
+}
+
+// clientMatchMask 匹配 "IP/位数"（CIDR）或 "IP/掩码"（点分、十六进制）写法。
+func clientMatchMask(rule string, ip net.IP) bool {
+	if _, ipnet, err := net.ParseCIDR(rule); err == nil { // 前缀长度写法
+		return ipnet.Contains(ip)
+	}
+	i := strings.IndexByte(rule, '/')
+	if i < 0 {
+		return false
+	}
+	base, mask := parseRuleIP(rule[:i]), parseRuleIP(rule[i+1:])
+	if base == nil || mask == nil {
+		return false
+	}
+	base, mask, ip = sameIPFamily(base, mask, ip)
+	if base == nil || mask == nil || ip == nil {
+		return false
+	}
+	m := net.IPMask(mask)
+	if _, total := m.Size(); total != len(m)*8 {
+		return false // 非连续掩码（Size 对这类掩码返回 0,0）
+	}
+	return ip.Mask(m).Equal(base.Mask(m))
+}
+
+// clientMatchRange 匹配 "起始IP-结束IP" 区间（两端必须同族）。
+func clientMatchRange(rule string, ip net.IP) bool {
+	lo, hi, ok := strings.Cut(rule, "-")
+	if !ok {
+		return false
+	}
+	a, b := parseRuleIP(lo), parseRuleIP(hi)
+	if a == nil || b == nil {
+		return false
+	}
+	a, b, ip = sameIPFamily(a, b, ip)
+	if a == nil || b == nil || ip == nil {
+		return false
+	}
+	return bytes.Compare(a, ip) <= 0 && bytes.Compare(ip, b) <= 0
+}
+
+// clientMatchWildcard 匹配 IPv4 四段通配符（每段 '*' 或 0-255）。
+func clientMatchWildcard(rule string, ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	parts := strings.Split(rule, ".")
+	if len(parts) != 4 {
+		return false
+	}
+	for i, p := range parts {
+		if p == "*" {
+			continue
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 || n > 255 || int(ip4[i]) != n {
+			return false
+		}
+	}
+	return true
+}
+
+// sameIPFamily 把三个 IP 统一到同一地址族（能表示为 IPv4 就都用 4 字节）。
+// 无法统一时返回三个 nil。
+func sameIPFamily(a, b, c net.IP) (net.IP, net.IP, net.IP) {
+	if a4, b4, c4 := a.To4(), b.To4(), c.To4(); a4 != nil && b4 != nil && c4 != nil {
+		return a4, b4, c4
+	}
+	a16, b16, c16 := a.To16(), b.To16(), c.To16()
+	if a16 == nil || b16 == nil || c16 == nil {
+		return nil, nil, nil
+	}
+	return a16, b16, c16
+}
+
+// validClientRule 校验单条客户端 IP 规则的语法（调用前无需预处理）。
+//
+// 合法形式：*、CIDR、点分/十六进制掩码、IPv4 四段通配符、同族区间、裸 IP。
+func validClientRule(rule string) error {
+	rule = strings.ToLower(strings.TrimSpace(rule))
+	switch {
+	case rule == "":
+		return errors.New("规则不能为空")
+	case rule == "*":
+		return nil
+	case strings.Contains(rule, "/"): // CIDR 或掩码
+		if _, _, err := net.ParseCIDR(rule); err == nil {
+			return nil
+		}
+		i := strings.IndexByte(rule, '/')
+		base, mask := parseRuleIP(rule[:i]), parseRuleIP(rule[i+1:])
+		if base == nil {
+			return fmt.Errorf("掩码规则的基地址无效: %q", rule[:i])
+		}
+		if mask == nil {
+			return fmt.Errorf("掩码无效: %q", rule[i+1:])
+		}
+		if base4, mask4 := base.To4(), mask.To4(); (base4 == nil) != (mask4 == nil) {
+			return fmt.Errorf("掩码与地址族不一致: %q", rule)
+		} else if base4 != nil {
+			mask = mask4 // IPv4 掩码统一成 4 字节，否则 Size() 按 16 字节判定为不连续
+		} else {
+			mask = mask.To16()
+		}
+		if _, total := net.IPMask(mask).Size(); total == 0 {
+			return fmt.Errorf("掩码不连续: %q", rule[i+1:])
+		}
+	case strings.Contains(rule, "-"): // 区间
+		lo, hi, _ := strings.Cut(rule, "-")
+		a, b := parseRuleIP(lo), parseRuleIP(hi)
+		if a == nil {
+			return fmt.Errorf("区间起始地址无效: %q", lo)
+		}
+		if b == nil {
+			return fmt.Errorf("区间结束地址无效: %q", hi)
+		}
+		if (a.To4() == nil) != (b.To4() == nil) {
+			return fmt.Errorf("区间两端地址族不一致: %q", rule)
+		}
+		if bytes.Compare(a.To16(), b.To16()) > 0 {
+			return fmt.Errorf("区间起始地址大于结束地址: %q", rule)
+		}
+	case strings.Contains(rule, "*"): // IPv4 四段通配符
+		parts := strings.Split(rule, ".")
+		if len(parts) != 4 {
+			return fmt.Errorf("通配符需写满 IPv4 四段（如 192.168.*.*）: %q", rule)
+		}
+		for _, p := range parts {
+			if p == "*" {
+				continue
+			}
+			if n, err := strconv.Atoi(p); err != nil || n < 0 || n > 255 || p == "" {
+				return fmt.Errorf("通配符段无效: %q", p)
+			}
+		}
+	default:
+		if parseRuleIP(rule) == nil {
+			return fmt.Errorf("IP 无效: %q", rule)
+		}
+	}
+	return nil
+}
+
 type SitePublic struct {
 	Header  map[string]SiteHeader   `yaml:"Header"`
 	Session map[string]SiteSession  `yaml:"Session"`
@@ -783,7 +1083,7 @@ type SitePublic struct {
 	Forward map[string]SiteForwards `yaml:"Forward"`
 	Proxy   map[string]SiteProxy    `yaml:"Proxy"`
 	Dynamic map[string]SiteDynamic  `yaml:"Dynamic"`
-	Connect SiteConnect             `yaml:"Connect"` // CONNECT 隧道网关（组级）
+	Connect []SiteConnect           `yaml:"Connect"` // CONNECT 隧道网关（组级）
 }
 
 // ConfigSiteSession 将公共 Session 配置合并到 origin（公共为底，origin 非零字段覆盖）。
@@ -1147,8 +1447,10 @@ func (T *Config) ParseFiles(file string) error {
 	}
 
 	// Config 内含 RWMutex，不能对 T 做整体赋值。
-	if err := next.Sites.Public.Connect.Validate(); err != nil {
-		return err
+	for _, c := range next.Sites.Public.Connect {
+		if err := c.Validate(); err != nil {
+			return err
+		}
 	}
 	T.Servers = next.Servers
 	T.Sites = next.Sites
@@ -1169,8 +1471,10 @@ func (T *Config) ParseReader(r io.Reader) error {
 	if err := json.NewDecoder(r).Decode(&tmp); err != nil {
 		return fmt.Errorf("decode config reader: %w", err)
 	}
-	if err := tmp.Sites.Public.Connect.Validate(); err != nil {
-		return fmt.Errorf("decode config reader: %w", err)
+	for _, c := range tmp.Sites.Public.Connect {
+		if err := c.Validate(); err != nil {
+			return fmt.Errorf("decode config reader: %w", err)
+		}
 	}
 	// 整份替换，避免 Decode 进已有 map 时残留已删除的键。
 	T.Servers = tmp.Servers
@@ -1202,9 +1506,12 @@ func (T *Config) parseFileLocked(file string) error {
 	if err := decodeByExt(ext, f, &tmp); err != nil {
 		return fmt.Errorf("decode config file %q: %w", file, err)
 	}
-	if err := tmp.Sites.Public.Connect.Validate(); err != nil {
-		return fmt.Errorf("decode config file %q: %w", file, err)
+	for _, c := range tmp.Sites.Public.Connect {
+		if err := c.Validate(); err != nil {
+			return fmt.Errorf("decode config file %q: %w", file, err)
+		}
 	}
+
 	T.Servers = tmp.Servers
 	T.Sites = tmp.Sites
 	T.ensureMaps()

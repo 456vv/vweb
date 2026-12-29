@@ -1,7 +1,8 @@
 # 完整 TOML 配置示例
 
 > 字段含义、单位与默认值见 [config-servers.md](config-servers.md) 与 [config-sites.md](config-sites.md)；
-> 加载/合并/校验规则见 [configuration.md](configuration.md)。
+> 加载/合并/校验规则见 [configuration.md](configuration.md)；运行时选项见 [runtime.md](runtime.md)；
+> 动态模板与静态化见 [dynamic.md](dynamic.md)。
 
 TOML 与 JSON 等价。启动：`-ConfigFile=config.toml`。
 
@@ -21,6 +22,8 @@ TOML 与 JSON 等价。启动：`-ConfigFile=config.toml`。
 - 键**大小写敏感**吗？`pelletier/go-toml` 匹配时大小写不敏感，但**请与示例保持一致**（首字母大写），避免歧义。
 - 内联表（`{ ... }`）只能写在一行内，且**之后不能再扩展**同名表。
 - `ParseFiles` 路径下 TOML 是**非严格**解析（未知字段静默忽略）；`Config.ParseReaderTOML` 才是严格模式。
+- 字符串一律用双引号（单引号是字面量字符串，不处理转义）；日期时间类型在 vweb 配置里用不到，时间字段都是整数。
+- `[[Sites.Site]]` 之后进入的 `[Sites.Site.Directory]` 等子表，**属于它上面最近的那个 `[[Sites.Site]]`**。
 
 ---
 
@@ -50,6 +53,10 @@ Root = "wwwroot"
 # ============ Servers.Public ============
 
 [Servers.Public.CC.default]
+PublicName = ""              # 公共条目里占位（引用自己无意义）
+Deadline = 0                 # 毫秒；0 = 不设置（填正数会在 accept 时刻硬切长连接）
+WriteDeadline = 0
+ReadDeadline = 0
 DisableKeepAlive = false
 KeepAlivePeriod = 30000      # 毫秒
 Linger = 0                   # 秒
@@ -58,15 +65,27 @@ ReadBuffer = 0
 WriteBuffer = 0
 
 [Servers.Public.CS.default]
+PublicName = ""
+ReadTimeout = 0              # 毫秒；0 = 不设置
+WriteTimeout = 0
 ReadHeaderTimeout = 10000    # 毫秒
 IdleTimeout = 60000          # 毫秒
 MaxHeaderBytes = 1048576     # 字节
 DisableKeepAlives = false
 ShutdownConn = true
 DisableGeneralOptionsHandler = false
+# TLS 省略 = nil（明文）；TOML 没有 null
 
 [Servers.Public.CS.https]
 PublicName = "default"
+ReadTimeout = 0              # 以下取零值 = 沿用 default 的值
+WriteTimeout = 0
+ReadHeaderTimeout = 0
+IdleTimeout = 0
+MaxHeaderBytes = 0
+DisableKeepAlives = false
+ShutdownConn = false
+DisableGeneralOptionsHandler = false
 
 [Servers.Public.CS.https.TLS]
 NextProtos = ["h2", "http/1.1"]
@@ -103,6 +122,9 @@ PublicName = "https"
 
 # ============ Sites.Public.Header ============
 
+[Sites.Public.Header.default]
+PublicName = ""
+
 [Sites.Public.Header.default.Static."*"]
 PageExpired = 86400          # 秒
 
@@ -130,6 +152,7 @@ Cache-Control = ["no-store"]
 # ============ Sites.Public.Session ============
 
 [Sites.Public.Session.default]
+PublicName = ""
 Name = "VID"
 Expired = 1200               # 秒（= 20 分钟）
 Size = 64
@@ -137,11 +160,15 @@ Salt = ""
 
 [Sites.Public.Session.long]
 PublicName = "default"
+Name = ""                    # 空 = 沿用 default 的 VID
 Expired = 604800             # 7 天（秒）
+Size = 0                     # 0 = 沿用 default 的 64
+Salt = ""
 
 # ============ Sites.Public.Dynamic ============
 
 [Sites.Public.Dynamic.default]
+PublicName = ""
 Ext = [".go", ".md"]
 Cache = true
 CacheParseTimeout = 60       # 秒；0 = 永不过期
@@ -151,13 +178,22 @@ CacheStaticTimeout = 0
 # ============ Sites.Public.Proxy ============
 
 [Sites.Public.Proxy.default]
+PublicName = ""
+Addr = ""                    # 上游形态字段留空 = 按 RePath 的 URL 走
+Host = ""
+Scheme = ""
 Protocols = ["http1", "http2"]
+ProxyURL = ""
+LocalAddr = ""
 DialTimeout = 10000
 DataTimeout = 300000
 HalfCloseTimeout = 30000
 KeepAlive = 30000
 FallbackDelay = 300
+# TLS 省略 = nil（不配置上游 TLS）；完整写法见站点 [Sites.Site.Proxy.api.TLS]
 TLSHandshakeTimeout = 10000
+DisableKeepAlives = false
+DisableCompression = false
 MaxIdleConns = 100
 MaxIdleConnsPerHost = 32
 MaxConnsPerHost = 0
@@ -165,18 +201,22 @@ IdleConnTimeout = 90000
 ResponseHeaderTimeout = 30000
 ExpectContinueTimeout = 1000
 MaxResponseHeaderBytes = 0
+ReadBufferSize = 0           # 字节；0 = 沿用 DefaultTransport 的 4KB
+WriteBufferSize = 0
 ForceAttemptHTTP2 = true
 HostMode = "target"
 XForwardedEnable = true      # 默认 false
 ErrorPageEnabled = true      # 默认 false
 MaxBodySize = 0              # 字节，0 = 不限
-ProxyConnectHeader = { X-Trace = ["abc"] }
+ProxyConnectHeader = { X-Trace = ["abc"] }   # 经 HTTP 代理 CONNECT 时附加的请求头
 
 # ============ Sites.Public.Plugin ============
 
 [Sites.Public.Plugin.RPC.default]
+PublicName = ""
 Status = true
 Addr = "127.0.0.1:9001"
+LocalAddr = ""
 Timeout = 5000
 KeepAlive = 30000
 FallbackDelay = 300
@@ -185,30 +225,55 @@ Path = "/_goRPC_"
 MaxConn = 100
 
 [Sites.Public.Plugin.HTTP.gateway]
+PublicName = ""
 Status = true
 Addr = "127.0.0.1:9000"
+LocalAddr = ""
+Timeout = 3000
+KeepAlive = 30000
+FallbackDelay = 300
+Path = ""                    # RPC 专用字段，HTTP 无效（此处仅为列全）
+MaxConn = 0                  # RPC 专用字段，HTTP 无效
+ProxyURL = ""
 Scheme = "http"
 Host = "backend"
-Timeout = 3000
-IdleConnTimeout = 90000
+# TLS 省略 = nil；完整写法见站点 [Sites.Site.Plugin.HTTP.weather.TLS]
+TLSHandshakeTimeout = 10000
+DisableKeepAlives = false
+DisableCompression = false
 MaxIdleConnsPerHost = 32
+MaxConnsPerHost = 0
+IdleConnTimeout = 90000
+ResponseHeaderTimeout = 30000
+ExpectContinueTimeout = 1000
+ProxyConnectHeader = {}
+MaxResponseHeaderBytes = 0
+ReadBufferSize = 0
+WriteBufferSize = 0
 ForceAttemptHTTP2 = true
 
 # ============ Sites.Public.Forward / Connect ============
 
 [Sites.Public.Forward.fallback]
+PublicName = ""
 
 [[Sites.Public.Forward.fallback.List]]
 Status = true
 Path = ["^/healthz$"]
+ExcludePath = []
 RePath = "/healthz.html"
+RedirectCode = 0             # 0 = 不转向
 End = true
+Proxy = ""                   # 空 = 使用 default 代理
 
-[Sites.Public.Connect]
+[[Sites.Public.Connect]]
 Status = false
 Proxy = "default"            # 必须是 Sites.Public.Proxy 里显式存在的名字
 Allow = ["*:443", "*.example.com", "10.0.0.0/8"]
 Deny = ["169.254.169.254:80"]
+ClientAllow = ["10.0.0.0/8", "192.168.*.*"]
+ClientDeny = ["10.1.2.3"]
+ClientIPHeader = ["X-Forwarded-For"]
 
 # ============ 站点 example ============
 
@@ -232,16 +297,37 @@ PublicName = "default"
 [Sites.Site.Session]
 PublicName = "long"
 
+# 预留未实现：Level 只有 0（禁用），Directory 不生效
+[Sites.Site.Log]
+Level = 0
+Directory = ""
+
 [Sites.Site.Forward."*"]
+PublicName = "fallback"
+
+# 带端口的请求靠 "*:8080" 兜底（"*" 只匹配不带端口的 Host）
+[Sites.Site.Forward."*:8080"]
 PublicName = "fallback"
 
 [Sites.Site.Proxy.api]
 PublicName = "default"
-Addr = "10.0.0.9:8080"
+Addr = "10.0.0.9:8443"
+Scheme = "https"
 Host = "api.internal"
 Protocols = ["http1"]
+LocalAddr = ""
 DataTimeout = 60000
 MaxIdleConnsPerHost = 64
+
+# 上游 TLS（SitePluginTLS），文件路径相对 -RootDir
+[Sites.Site.Proxy.api.TLS]
+ServerName = "api.internal"
+InsecureSkipVerify = false
+NextProtos = ["http/1.1"]
+CipherSuites = []
+ClientSessionCache = 64      # TLS 会话恢复缓存大小（>0 启用）
+CurvePreferences = [23, 24]  # 曲线偏好：23=P256, 24=P384, 25=P521, 29=X25519
+RootCAs = ["ssl/internal-ca.crt"]            # 自定义根证书（.cer/.crt/.pem）
 
 [Sites.Site.Proxy.grpc]
 Protocols = ["h2c"]          # h2c 必须独占一个代理条目
@@ -255,6 +341,7 @@ DisableCompression = true
 
 [Sites.Site.Proxy.exit]
 ProxyURL = "http://user:pass@10.0.0.1:3128"
+LocalAddr = "127.0.0.1"     # 本地拨号 IP（不带端口时自动补 :0）
 DialTimeout = 5000
 
 [Sites.Site.Plugin.RPC.user]
@@ -270,11 +357,17 @@ Scheme = "https"
 
 [Sites.Site.Plugin.HTTP.weather.TLS]
 ServerName = "api.weather.example.com"
+InsecureSkipVerify = false
 NextProtos = ["h2", "http/1.1"]
+CipherSuites = []
+ClientSessionCache = 0
+CurvePreferences = []
+RootCAs = []
 
 [Sites.Site.ErrorPage]
 "404" = "404.html"
-"500" = "500.html"
+"403" = "403.html"
+"502" = "502.html"
 
 # ============ 站点 api（第二个站点） ============
 
@@ -363,6 +456,10 @@ PublicName = "default"
 
 > TOML 没有 `null`。所以“显式关闭”只能靠布尔/数值字段，不能把指针字段（如 `TLS`）置空
 > —— 想关闭继承来的 TLS，只能换个不引用它的 `CS`。
+>
+> 完整示例里 `Public` 下的每个条目都按“字段全写、值取默认”列出（含 `PublicName = ""` 这类占位）；
+> 指针字段 `TLS` 默认即 `nil`，示例直接省略该键（完整写法见 `[Sites.Site.Proxy.api.TLS]` 与
+> `[Sites.Site.Plugin.HTTP.weather.TLS]`）。
 
 ---
 

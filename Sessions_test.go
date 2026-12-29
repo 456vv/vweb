@@ -1,7 +1,6 @@
 package vweb
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -47,9 +46,9 @@ func TestSessions_SessionID(t *testing.T) {
 			t.Parallel()
 			ss := &Sessions{Name: c.sessName, Size: 8}
 			if c.setID != "" {
-				ss.SetSession(c.setID, new(Session))
+				ss.Set(c.setID, new(Session))
 			}
-			id, err := ss.SessionID(c.req)
+			id, err := ss.Token(c.req)
 			if (err != nil) != c.wantErr {
 				t.Fatalf("name=%s, err=%v, wantErr=%v", c.name, err, c.wantErr)
 			}
@@ -64,7 +63,7 @@ func TestSessions_SessionID(t *testing.T) {
 func TestSessions_triggerDeadSession(t *testing.T) {
 	t.Parallel()
 	ss := &Sessions{Expired: 10 * time.Millisecond, Name: "VID", Size: 8}
-	ss.NewSession("id")
+	ss.Set("id", new(Session))
 	ms := ss.ss.Get("id").(*manageSession)
 
 	if dead, toFree := ss.triggerDeadSession(ms, ss.Expired); dead || toFree != nil {
@@ -82,7 +81,7 @@ func TestSessions_triggerDeadSession(t *testing.T) {
 	}
 }
 
-// TestSessions_generateSessionID 合并长度、唯一性、Size=0 回退、newRandomSession。
+// TestSessions_generateSessionID 合并长度、唯一性、Size=0 回退、New。
 func TestSessions_generateSessionID(t *testing.T) {
 	t.Parallel()
 	t.Run("长度与唯一性", func(t *testing.T) {
@@ -105,11 +104,11 @@ func TestSessions_generateSessionID(t *testing.T) {
 			t.Fatalf("回退长度 64，实得 %d", len(id))
 		}
 	})
-	t.Run("newRandomSession 唯一性", func(t *testing.T) {
+	t.Run("New 唯一性", func(t *testing.T) {
 		ss := &Sessions{Size: 8}
 		seen := make(map[string]struct{}, 100)
 		for i := 0; i < 100; i++ {
-			id := ss.newRandomSession().Token()
+			id := ss.New().Token()
 			if _, ok := seen[id]; ok {
 				t.Fatalf("重复 ID: %s", id)
 			}
@@ -125,16 +124,17 @@ func TestSessions_generateSessionID(t *testing.T) {
 func TestSessions_DelGet(t *testing.T) {
 	t.Parallel()
 	ss := &Sessions{Name: "VID", Size: 8}
-	a := ss.NewSession("id")
+	a := ss.Set("id", new(Session))
 	a.Set("k", "v")
-	if b := ss.NewSession("id"); a != b || b.Get("k") != "v" {
-		t.Fatal("已存在 id 应返回原 session 且数据保留")
-	}
-	if _, ok := ss.GetSession("id"); !ok {
+
+	if a.Get("k") != "v" {
 		t.Fatal("应能读到")
 	}
-	ss.DelSession("id")
-	if _, ok := ss.GetSession("id"); ok {
+	if _, ok := ss.Get("id"); !ok {
+		t.Fatal("应能读到")
+	}
+	ss.Del("id")
+	if _, ok := ss.Get("id"); ok {
 		t.Fatal("删除后应读不到")
 	}
 }
@@ -158,7 +158,7 @@ func TestSessions_CheckDeadAll(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			ss := &Sessions{Expired: c.expired, Name: "VID", Size: 8}
-			s := ss.NewSession("id")
+			s := ss.New()
 			var freed atomic.Bool
 			_ = s.Defer(func() { freed.Store(true) })
 			if c.sleep > 0 {
@@ -179,12 +179,12 @@ func TestSessions_CheckDeadAll(t *testing.T) {
 			}
 		})
 	}
-	t.Run("过期后 GetSession 立即不可读", func(t *testing.T) {
+	t.Run("过期后 Get 立即不可读", func(t *testing.T) {
 		t.Parallel()
 		ss := &Sessions{Expired: 10 * time.Millisecond, Name: "VID", Size: 8}
-		ss.SetSession("id", new(Session))
+		ss.Set("id", new(Session))
 		time.Sleep(30 * time.Millisecond)
-		if _, ok := ss.GetSession("id"); ok {
+		if _, ok := ss.Get("id"); ok {
 			t.Fatal("过期会话应不可读")
 		}
 	})
@@ -201,13 +201,13 @@ func TestSessions_WriteToClient(t *testing.T) {
 		if cook, ok := rw.Header()["Set-Cookie"]; !ok || len(cook) == 0 {
 			t.Fatal("Cookie 写入不成功")
 		}
-		if _, ok := ss.GetSession(s.Token()); !ok {
+		if _, ok := ss.Get(s.Token()); !ok {
 			t.Fatal("Session 无法存储")
 		}
 	})
 	t.Run("同名 Set-Cookie 去重", func(t *testing.T) {
 		ss := &Sessions{Name: "VID", Size: 8}
-		s := ss.SetSession("valid-id", new(Session))
+		s := ss.Set("valid-id", new(Session))
 		rw := httptest.NewRecorder()
 		rw.Header().Add("Set-Cookie", "VID=other; Path=/")
 		req := httptest.NewRequest("GET", "/", nil)
@@ -239,7 +239,7 @@ func TestSessions_InstantDeadAll(t *testing.T) {
 		const n = 1000
 		var count atomic.Int32
 		for i := 0; i < n; i++ {
-			s := ss.NewSession(fmt.Sprintf("id-%d", i))
+			s := ss.New()
 			if err := s.Defer(func() { count.Add(1) }); err != nil {
 				t.Fatal(err)
 			}
@@ -267,33 +267,33 @@ func TestSessions_FreeOutsideLock(t *testing.T) {
 	t.Parallel()
 	t.Run("过期触发", func(t *testing.T) {
 		ss := &Sessions{Expired: 10 * time.Millisecond, Name: "VID", Size: 8}
-		s := ss.NewSession("id")
+		s := ss.Set("id", new(Session))
 		done := make(chan struct{})
-		if err := s.Defer(func() { ss.DelSession("id"); close(done) }); err != nil {
+		if err := s.Defer(func() { ss.Del("id"); close(done) }); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(20 * time.Millisecond)
-		if _, ok := ss.GetSession("id"); ok {
+		if _, ok := ss.Get("id"); ok {
 			t.Fatal("过期会话应不可读")
 		}
 		waitClosed(t, done, 2*time.Second, "过期路径 Defer 在锁内执行，导致死锁")
 	})
-	t.Run("SetSession 替换", func(t *testing.T) {
+	t.Run("Set 替换", func(t *testing.T) {
 		ss := &Sessions{Name: "VID", Size: 8}
-		a := ss.NewSession("id")
+		a := ss.Set("id", new(Session))
 		done := make(chan struct{})
-		if err := a.Defer(func() { ss.DelSession("other"); close(done) }); err != nil {
+		if err := a.Defer(func() { ss.Del("other"); close(done) }); err != nil {
 			t.Fatal(err)
 		}
-		ss.SetSession("id", new(Session))
-		waitClosed(t, done, 2*time.Second, "SetSession 中 Free 在锁内执行，导致死锁")
+		ss.Set("id", new(Session))
+		waitClosed(t, done, 2*time.Second, "Set 中 Free 在锁内执行，导致死锁")
 	})
 	t.Run("CheckDeadAll 不在 Range 内 Free", func(t *testing.T) {
 		ss := &Sessions{Expired: 10 * time.Millisecond}
 		const n = 10
 		var count atomic.Int32
 		for i := 0; i < n; i++ {
-			s := ss.NewSession(fmt.Sprintf("id-%d", i))
+			s := ss.New()
 			if err := s.Defer(func() { ss.Len(); count.Add(1) }); err != nil {
 				t.Fatal(err)
 			}
@@ -308,8 +308,8 @@ func TestSessions_FreeOutsideLock(t *testing.T) {
 	})
 }
 
-// TestSessions_newRandomSession_Conflict 合并冲突下唯一性与兜底触发。
-func TestSessions_newRandomSession_Conflict(t *testing.T) {
+// TestSessions_New_Conflict 合并冲突下唯一性与兜底触发。
+func TestSessions_New_Conflict(t *testing.T) {
 	t.Parallel()
 	ss := &Sessions{Size: 1} // 只产生 64 种 ID，冲突概率极高
 	const n = 200
@@ -319,7 +319,7 @@ func TestSessions_newRandomSession_Conflict(t *testing.T) {
 		base[string(encodeStd[i])] = struct{}{}
 	}
 	for i := 0; i < n; i++ {
-		id := ss.newRandomSession().Token()
+		id := ss.New().Token()
 		if _, ok := seen[id]; ok {
 			t.Fatalf("重复 ID: %s", id)
 		}
@@ -329,8 +329,8 @@ func TestSessions_newRandomSession_Conflict(t *testing.T) {
 	for id := range base {
 		ss.ss.Set(id, &manageSession{s: &Session{id: id}})
 	}
-	a := ss.newRandomSession().Token()
-	b := ss.newRandomSession().Token()
+	a := ss.New().Token()
+	b := ss.New().Token()
 	if a == b {
 		t.Fatalf("兜底 ID 不唯一：%s", a)
 	}
@@ -342,8 +342,8 @@ func TestSessions_newRandomSession_Conflict(t *testing.T) {
 	}
 }
 
-// TestSessions_SetSession 合并替换语义、setSessionLocked 返回 toFree。
-func TestSessions_SetSession(t *testing.T) {
+// TestSessions_Set 合并替换语义、SetLocked 返回 toFree。
+func TestSessions_Set(t *testing.T) {
 	t.Parallel()
 	t.Run("替换旧会话并同步 Free", func(t *testing.T) {
 		ss := &Sessions{Size: 10, Name: "vid"}
@@ -352,18 +352,18 @@ func TestSessions_SetSession(t *testing.T) {
 		if err := a.Defer(func() { close(cleanup) }); err != nil {
 			t.Fatal(err)
 		}
-		ss.SetSession("id", a)
+		ss.Set("id", a)
 
 		b := new(Session)
-		if got := ss.SetSession("id", b); got != b {
+		if got := ss.Set("id", b); got != b {
 			t.Fatal("没有覆盖之前的会话")
 		}
 		waitClosed(t, cleanup, 2*time.Second, "旧会话 Defer 未执行（Free 可能未调用）")
 	})
-	t.Run("setSessionLocked 返回 toFree 供锁外释放", func(t *testing.T) {
+	t.Run("SetLocked 返回 toFree 供锁外释放", func(t *testing.T) {
 		ss := &Sessions{Name: "VID", Size: 8}
 		old := new(Session)
-		ss.SetSession("id", old)
+		ss.Set("id", old)
 		newS := new(Session)
 		result, toFree := func() (*Session, *Session) {
 			ss.mu.Lock()
@@ -381,10 +381,10 @@ func TestSessions_SetSession(t *testing.T) {
 	})
 	t.Run("nil session 不写入", func(t *testing.T) {
 		ss := &Sessions{Name: "VID", Size: 8}
-		if got := ss.SetSession("id", nil); got != nil {
+		if got := ss.Set("id", nil); got != nil {
 			t.Fatalf("nil session 应返回 nil，得到 %v", got)
 		}
-		if _, ok := ss.GetSession("id"); ok {
+		if _, ok := ss.Get("id"); ok {
 			t.Fatal("nil session 不应写入")
 		}
 	})
@@ -419,7 +419,7 @@ func TestSessions_ConfigureRace(t *testing.T) {
 	})
 	t.Run("Expired", func(t *testing.T) {
 		ss := &Sessions{Expired: time.Millisecond}
-		ss.NewSession("id")
+		ss.New()
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(1)
@@ -448,12 +448,12 @@ func TestSessions_ConfigureRace(t *testing.T) {
 func TestSessions_DelSetRace(t *testing.T) {
 	t.Parallel()
 	s := &Sessions{Expired: time.Hour, Name: "VID", Size: 16}
-	s.SetSession("id1", new(Session))
+	s.Set("id1", new(Session))
 	var wg sync.WaitGroup
 	for i := 0; i < 200; i++ {
 		wg.Add(2)
-		go func() { defer wg.Done(); s.DelSession("id1") }()
-		go func() { defer wg.Done(); s.SetSession("id1", new(Session)) }()
+		go func() { defer wg.Done(); s.Del("id1") }()
+		go func() { defer wg.Done(); s.Set("id1", new(Session)) }()
 		wg.Wait()
 	}
 }
@@ -464,13 +464,13 @@ func TestSessions_processDeadAll(t *testing.T) {
 	var nss Sessions
 	nss.Expired = time.Second
 	ns := new(Session)
-	nss.SetSession("A", ns)
+	nss.Set("A", ns)
 	cleanup := make(chan struct{})
 	if err := ns.Defer(func() { close(cleanup) }); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(2 * time.Second)
-	nss.SetSession("B", new(Session))
+	nss.Set("B", new(Session))
 	nss.CheckDeadAll()
 	if nss.ss.Has("A") {
 		t.Fatal("无法删除过期Session条目")

@@ -130,7 +130,6 @@
 						"Timeout":10000,
 						"KeepAlive":1800000,
 						"FallbackDelay":300,
-						"DualStack":true,
 						"IdeConn":100,
 						"MaxConn":100,
 						"Addr":"127.0.0.1:9000",
@@ -146,7 +145,6 @@
 						"Timeout":5000,
 						"KeepAlive":60000,
 						"FallbackDelay":300,
-						"DualStack":true,
 						"TLSHandshakeTimeout":0,
 						"DisableKeepAlives":false,
 						"DisableCompression":false,
@@ -187,15 +185,7 @@
                     "Ext":[".bw", ".ank", ".gop", ".yg"],
                     "Cache":true,
                     "CacheParseTimeout":60,
-                    "CacheStaticFileDir":"public",
-                    "CacheStaticAllowPath":["/b/"]
-                }
-            },
-            "Property":{
-                "A":{
-                    "ConnMaxNumber": 0,
-                    "ConnSpeed": 0,
-                    "BuffSize": 10240
+                    "CacheStaticFileDir":"public"
                 }
             }
 		},
@@ -259,9 +249,6 @@
 			"ErrorPage":{},
 			"Session":{
 				"PublicName":"A"
-			},
-			"Property":{
-                "PublicName": "A"
 			}
 		},{
 			"Status":true,
@@ -289,9 +276,6 @@
 			"ErrorPage":{},
 			"Session":{
 				"PublicName":"A"
-			},
-			"Property":{
-                "PublicName": "A"
 			}
 		}]
 	}

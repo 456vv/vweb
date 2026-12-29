@@ -115,12 +115,12 @@ func TestSiteConnect_AllowTarget_Star(t *testing.T) {
 // 解析层校验：ParseReader 遇到非法 Connect 规则应报错，且不污染已解析的配置。
 func TestParseReader_InvalidConnectRule(t *testing.T) {
 	var c Config
-	cfg := `{"Sites":{"Public":{"Connect":{"Status":true,"Allow":["10.0.0.1"],"Deny":["10.0.0.0/33"]}}}}`
+	cfg := `{"Sites":{"Public":{"Connect":[{"Status":true,"Allow":["10.0.0.1"],"Deny":["10.0.0.0/33"]}]}}}`
 	if err := c.ParseReader(strings.NewReader(cfg)); err == nil {
 		t.Fatal("ParseReader 应拒绝非法 Connect 规则")
 	}
 	// 失败后配置保持为空（未被半份污染）。
-	if c.Sites.Public.Connect.Status {
+	if len(c.Sites.Public.Connect) > 0 {
 		t.Fatal("解析失败后不应留下已应用的 Connect 配置")
 	}
 }

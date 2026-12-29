@@ -149,11 +149,11 @@ func TestSitePool_Start(t *testing.T) {
 
 	site := sp.NewSite("A")
 	site.sessions.Expired = time.Second * 2 // 设置2秒过期
-	session := site.sessions.NewSession("a-session")
+	session := site.sessions.Set("a-session", new(Session))
 	session.Set("key", "val")
 
 	time.Sleep(time.Second * 3) // 3秒后会话过期了
-	if _, ok := site.sessions.GetSession("a-session"); ok {
+	if _, ok := site.sessions.Get("a-session"); ok {
 		t.Fatal("error")
 	}
 }
@@ -216,7 +216,7 @@ func TestSitePool_Close_Idempotent(t *testing.T) {
 func TestSitePool_Close_CleansUpDefer(t *testing.T) {
 	sp := NewSitePool()
 	site := sp.NewSite("A")
-	session := site.sessions.NewSession("s1")
+	session := site.sessions.New()
 	done := make(chan struct{})
 	session.Defer(func() { close(done) })
 	sp.Close()
@@ -267,7 +267,7 @@ func TestSiteMan_PortWildcard(t *testing.T) {
 func TestSessions_InstantDeadAll_via_SitePool(t *testing.T) {
 	sp := NewSitePool()
 	site := sp.NewSite("A")
-	s := site.sessions.NewSession("id")
+	s := site.sessions.New()
 	done := make(chan struct{})
 	s.Defer(func() { close(done) })
 	site.sessions.InstantDeadAll()

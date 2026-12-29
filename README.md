@@ -9,16 +9,18 @@
 | 文档 | 内容 |
 | --- | --- |
 | **[docs/readme.md](docs/readme.md)** | 文档索引 + **单位/默认值速查**（时间字段单位不统一，先看这里） |
-| [docs/configuration.md](docs/configuration.md) | 配置加载、子配置、公共模板引用与合并、热重载、校验、**常见坑清单** |
+| [docs/configuration.md](docs/configuration.md) | 配置加载、子配置、公共模板引用与合并、热重载、校验粒度、**废弃字段表**、**常见坑清单** |
 | [docs/config-servers.md](docs/config-servers.md) | `Servers` 逐字段参考（`CC` / `CS` / `TLS` / `Listen`） |
 | [docs/config-sites.md](docs/config-sites.md) | `Sites` 逐字段参考（站点 / `Forward` / `Proxy` / `Plugin` / `Dynamic` / `Header` / `Session` / `Connect`） |
+| [docs/dynamic.md](docs/dynamic.md) | 动态模板：后缀与引擎、文件首行约定、两级缓存、静态化与 `Dot.SaveStatic` |
+| [docs/runtime.md](docs/runtime.md) | 启动参数、`Group` 运行时选项、自动证书、`Start`/`Close` 顺序与信号语义 |
 | [docs/config-json.md](docs/config-json.md) · [docs/config-yaml.md](docs/config-yaml.md) · [docs/config-toml.md](docs/config-toml.md) | 三种格式的完整示例 |
 
 ---
 
 ## 特性
 
-- **多站点托管**：一个进程管理多个站点，按 `Host` 隔离；支持通配符域名（`*.example.com`、`*.*.example.com`、`*`）。
+- **多站点托管**：一个进程管理多个站点，按 `Host` 隔离；支持按标签的通配符域名（`*.example.com`、`*.*.example.com`、`*` —— `*` 只顶一个标签，且端口按字面匹配）
 - **多监听地址**：配置即可同时启动任意数量的 `IP:Port` 监听；连接参数、服务器参数、TLS 可独立配置并热重载。
 - **动态模板执行**：按文件后缀路由到不同引擎（`yaegi`、`yaegi2`、`igop`、`template`、`wasm`）；支持模板缓存（`Cache`、`CacheParseTimeout`）与静态化落盘（`CacheStaticFileDir`、`CacheStaticTimeout` + `Dot.SaveStatic`）。
 - **路由能力**：精确匹配（`O(1)`）、正则（`^`/`$` 界定）、通配符（`[]*?\`）、占位符（`/user/{id}`、`b{id}b`）、按 HTTP 方法分组；三种注册方式 `Func` / `Dot` / `Handle`。
@@ -222,7 +224,7 @@ vweb/
         },
         "Session": { "Name": "VID", "Expired": 1200 },     // 秒
         "Header": { "MIME": { ".wasm": "application/wasm" } },
-        "ErrorPage": { "404": "404.html", "500": "500.html" }
+        "ErrorPage": { "404": "404.html", "502": "502.html" }
       }
     ]
   }
@@ -240,7 +242,7 @@ vweb/
 
 `0` 大多表示“用库/系统默认值”，不是“不限”。逐字段的默认值见 [docs/config-servers.md](docs/config-servers.md) 与 [docs/config-sites.md](docs/config-sites.md)。
 
-> **`Status` 默认是 `false`**：`Listen`、`Site`、`SitePlugin`、`SiteForward` 都必须显式写 `true`。
+> **`Status` 默认是 `false`**：`Listen`、`Site`、`SitePlugin`、`SiteForward`、`SiteConnect` 都必须显式写 `true`。
 
 ### 子配置文件
 
@@ -409,12 +411,15 @@ http.ListenAndServe(":8080", p)
   "Sites": {
     "Public": {
       "Proxy": { "exit": { "ProxyURL": "http://user:pass@10.0.0.1:3128" } },
-      "Connect": {
+      "Connect": [{
         "Status": true,
         "Proxy": "exit",
         "Allow": ["*:443", "*.example.com", "10.0.0.0/8"],
-        "Deny": ["169.254.169.254:80"]
-      }
+        "Deny": ["169.254.169.254:80"],
+        "ClientAllow": ["10.0.0.0/8", "192.168.*.*"],
+        "ClientDeny": ["10.1.2.3"],
+        "ClientIPHeader": ["CF-Connecting-IP"]
+      }]
     }
   }
 }
@@ -422,6 +427,11 @@ http.ListenAndServe(":8080", p)
 
 - `Proxy` 必须**显式**指向 `Sites.Public.Proxy` 中已存在的名字（不提供隐式默认出口，避免绕过白名单）。
 - `Allow` 为空 = **全部拒绝**；`Deny` 优先于 `Allow`。
+- `ClientAllow/ClientDeny` 是**客户端来源**规则（谁能来连），与 `Allow/Deny`（能去哪里）两条链独立；
+  与目标白名单相反，`ClientAllow` 为空 = **不限制**。
+- 客户端规则支持 `*`、裸 IP、CIDR（`10.0.0.0/8`）、掩码（`10.0.0.0/255.0.0.0`）、
+  通配符（`192.168.*.*`）、区间（`10.0.0.1-10.0.0.50`），加载期校验。
+- `ClientIPHeader` 仅在本服务前面有**可信代理**（会覆盖该头）时配置，否则客户端可伪造绕过规则。
 - 规则语法在**加载期**校验，非法规则导致整份配置被拒绝（避免 `Deny` 的 typo 变成 fail-open）。
 - **通配子域不能带端口**：`*.example.com` ✅；`*.example.com:443` ❌（整份配置被拒）。
 - `CONNECT` 的 Host 是隧道目标而非 vhost，所以只能配置在公共层（无法按站点区分）。

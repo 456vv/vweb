@@ -414,7 +414,7 @@ func TestGroup_UpdateConfig_ConnectProxy(t *testing.T) {
 			g := NewGroup()
 			defer g.Close()
 			conf := &config.Config{}
-			conf.Sites.Public.Connect = config.SiteConnect{Status: tt.status, Proxy: tt.proxy}
+			conf.Sites.Public.Connect = []config.SiteConnect{{Status: tt.status, Proxy: tt.proxy}}
 			conf.Sites.Public.Proxy = tt.pubProxy
 			err := g.UpdateConfig(conf)
 			if (err != nil) != tt.wantErr {
